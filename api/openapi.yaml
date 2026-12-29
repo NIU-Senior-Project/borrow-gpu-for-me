@@ -1,0 +1,147 @@
+openapi: 3.0.3
+info:
+  title: borrow-gpu-for-me Manager API
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /healthz:
+    get:
+      responses:
+        '200': {description: Process is alive}
+  /readyz:
+    get:
+      responses:
+        '200': {description: Manager storage is ready}
+  /v1/nodes:
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        '200': {description: Sanitized node capabilities, leases and prices}
+  /v1/nodes/register:
+    post:
+      security: [{bearerAuth: []}]
+      description: Initial join token or existing node credential.
+      responses:
+        '200': {description: Node ID, unique node token and heartbeat lease}
+        '401': {ref: '#/components/responses/Unauthorized'}
+  /v1/nodes/{nodeId}/heartbeat:
+    post:
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/NodeId'}]
+      responses:
+        '200': {description: Lease renewed}
+        '401': {ref: '#/components/responses/Unauthorized'}
+  /v1/nodes/{nodeId}:
+    patch:
+      security: [{bearerAuth: []}]
+      description: Node owner or admin updates price or drain state.
+      parameters: [{$ref: '#/components/parameters/NodeId'}]
+      responses:
+        '200': {description: Sanitized node}
+        '403': {ref: '#/components/responses/Forbidden'}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/jobs:
+    post:
+      security: [{bearerAuth: []}]
+      description: Submit exactly one bounded job; Idempotency-Key is supported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JobSpec'}
+      responses:
+        '202': {description: Persistent job record with QUEUED state}
+        '400': {ref: '#/components/responses/BadRequest'}
+        '401': {ref: '#/components/responses/Unauthorized'}
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        '200': {description: Jobs belonging to the caller; administrators see all}
+  /v1/jobs/{jobId}:
+    get:
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/JobId'}]
+      responses:
+        '200': {description: Structured job state, error and optional usage}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/jobs/{jobId}/cancel:
+    post:
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/JobId'}]
+      responses:
+        '200': {description: Current job after idempotent cancellation request}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/jobs/{jobId}/logs:
+    get:
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/JobId'}
+        - {in: query, name: cursor, schema: {type: integer, minimum: 0}, required: false}
+        - {in: query, name: max_bytes, schema: {type: integer, minimum: 1, maximum: 65536}, required: false}
+      responses:
+        '200': {description: Bounded chunk, next cursor and terminal flag}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/jobs/{jobId}/artifacts:
+    get:
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/JobId'}]
+      responses:
+        '200': {description: Artifact metadata including size and SHA-256}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/jobs/{jobId}/artifacts/{fileName}:
+    get:
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/JobId'}
+        - {in: path, name: fileName, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Recorded artifact bytes}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/usage/{jobId}:
+    get:
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/JobId'}]
+      responses:
+        '200': {description: Immutable usage estimate for a terminal job}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/metrics:
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        '200': {description: Aggregate counts only}
+        '403': {ref: '#/components/responses/Forbidden'}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+  parameters:
+    NodeId: {in: path, name: nodeId, required: true, schema: {type: string, pattern: '^node_[a-f0-9]{32}$'}}
+    JobId: {in: path, name: jobId, required: true, schema: {type: string, pattern: '^job_[a-f0-9]{32}$'}}
+  schemas:
+    JobSpec:
+      type: object
+      required: [image, script, max_runtime_seconds, max_price_micros_per_hour]
+      properties:
+        image: {type: string, minLength: 1, maxLength: 256}
+        script: {type: string, minLength: 1, maxLength: 262144}
+        gpu_count: {type: integer, minimum: 1, maximum: 8, default: 1}
+        min_gpu_memory_mb: {type: integer, minimum: 0, default: 0}
+        gpu_vendor: {type: string, enum: ['', NVIDIA, AMD], default: ''}
+        gpu_model: {type: string, maxLength: 128, default: ''}
+        target_node: {type: string, default: ''}
+        max_runtime_seconds: {type: integer, minimum: 1, maximum: 86400}
+        queue_timeout_seconds: {type: integer, minimum: 1, maximum: 86400, default: 300}
+        max_price_micros_per_hour: {type: integer, format: int64, minimum: 0}
+    Error:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        retryable: {type: boolean}
+  responses:
+    BadRequest: {description: Schema or policy violation}
+    Unauthorized: {description: Missing or invalid bearer token}
+    Forbidden: {description: Authenticated principal lacks permission}
+    NotFound: {description: Absent resource, or a job not owned by the caller}
+security: [{bearerAuth: []}]
