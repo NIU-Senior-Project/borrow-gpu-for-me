@@ -445,7 +445,10 @@ void ManagerService::dispatch_once() {
         return a.created_at_ms < b.created_at_ms;
     });
     for (const auto& queued : jobs) {
-        if (queued.status != JobStatus::QUEUED) continue;
+        // A node may acknowledge allocation while its worker is still QUEUED.
+        // Such an assigned job belongs to poll_once: redispatching it would see
+        // its own GPU reservation as unavailable and could hit the queue deadline.
+        if (queued.status != JobStatus::QUEUED || !queued.node_id.empty()) continue;
         if (queued.queue_deadline_ms <= now_ms()) {
             store_.mutate_job(queued.id, [](JobRecord& job) {
                 job.status = JobStatus::FAILED;
@@ -488,8 +491,9 @@ void ManagerService::dispatch_once() {
 
 void ManagerService::poll_once() {
     for (const auto& snapshot : store_.jobs()) {
-        if (is_terminal(snapshot.status) || snapshot.node_id.empty() ||
-            snapshot.status == JobStatus::QUEUED) continue;
+        // Assigned QUEUED is a real node-side state and must be polled until
+        // the worker starts; only unassigned queue entries are excluded here.
+        if (is_terminal(snapshot.status) || snapshot.node_id.empty()) continue;
         const auto node = store_.node(snapshot.node_id);
         if (!node) continue;
         const auto result = ApiClient(node->callback_url, node->token).get(

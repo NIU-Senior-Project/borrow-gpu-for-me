@@ -71,7 +71,10 @@ QUEUED -> DISPATCHING -> RUNNING -> SUCCEEDED
 ```
 
 `DISPATCHING` is transient and persisted so crash analysis can distinguish it from
-an unassigned queue item. Every state carries timestamps and an optional structured
+an unassigned queue item. A node may acknowledge an allocated job as `QUEUED` until its
+worker starts. The manager keeps that node binding and polls it; it neither redispatches
+the job nor applies the unassigned queue deadline to it. Every state carries timestamps
+and an optional structured
 error `{code,message,retryable}`. A non-zero exit, signal, image failure and exec
 failure yield `FAILED`; deadline expiry yields `TIMED_OUT`. Not-found jobs yield
 404, never an indefinite `202`.

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -106,7 +107,90 @@ protected:
     std::string manager_url;
     std::string node_id;
 };
+
+struct HttpServerThread {
+    httplib::Server server;
+    std::thread worker;
+    ~HttpServerThread() {
+        server.stop();
+        if (worker.joinable()) worker.join();
+    }
+};
 }  // namespace
+
+TEST(ManagerDispatch, AssignedQueuedJobIsPolledPastItsQueueDeadline) {
+    const auto root = fs::temp_directory_path() / ("bgfm-assigned-queued-" + random_hex(8));
+    std::atomic<int> dispatches{0};
+    std::atomic<int> status_polls{0};
+    JobRecord assigned;
+    std::mutex assigned_mutex;
+    HttpServerThread fake_node;
+    fake_node.server.Post("/v1/internal/jobs", [&](const httplib::Request& request, httplib::Response& response) {
+        ++dispatches;
+        std::lock_guard<std::mutex> lock(assigned_mutex);
+        assigned = job_from_json(json::parse(request.body));
+        assigned.status = JobStatus::QUEUED;
+        assigned.node_id = "node_delayed";
+        assigned.gpu_ids = {"gpu0"};
+        response.status = 202;
+        response.set_content(to_json(assigned).dump(), "application/json");
+    });
+    fake_node.server.Get(R"(/v1/internal/jobs/([^/]+))", [&](const httplib::Request&, httplib::Response& response) {
+        ++status_polls;
+        std::lock_guard<std::mutex> lock(assigned_mutex);
+        auto current = assigned;
+        if (now_ms() - assigned.updated_at_ms >= 1300) {
+            current.status = JobStatus::SUCCEEDED;
+            current.started_at_ms = assigned.updated_at_ms + 100;
+            current.finished_at_ms = now_ms();
+            current.runtime_ms = current.finished_at_ms - current.started_at_ms;
+        }
+        response.set_content(to_json(current).dump(), "application/json");
+    });
+    const auto port = fake_node.server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    fake_node.worker = std::thread([&] { fake_node.server.listen_after_bind(); });
+
+    ManagerConfig config;
+    config.state_directory = (root / "manager").string();
+    config.bind_port = 0;
+    config.poll_interval_ms = 20;
+    config.users = {{"alice", "alice-token-0123456789", {"user"}}};
+    ManagerService manager(config);
+    manager.start();
+    NodeRecord node;
+    node.id = "node_delayed";
+    node.token = "delayed-node-token";
+    node.name = "delayed-ack-node";
+    node.callback_url = "http://127.0.0.1:" + std::to_string(port);
+    node.owner_id = "alice";
+    node.devices = {{"gpu0", "AMD", "Test GPU", 8192, "/dev/null"}};
+    node.last_heartbeat_ms = now_ms();
+    node.lease_expires_ms = node.last_heartbeat_ms + 5000;
+    manager.store().put_node(node);
+
+    auto value = spec();
+    value.queue_timeout_seconds = 1;
+    ApiClient client(manager.base_url(), "alice-token-0123456789");
+    const auto submitted = client.post("/v1/jobs", json(value), "assigned-queued-key");
+    require_status(submitted, 202);
+    auto job = job_from_json(submitted.json());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!is_terminal(job.status) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto current = client.get("/v1/jobs/" + job.id);
+        require_status(current, 200);
+        job = job_from_json(current.json());
+    }
+    EXPECT_EQ(job.status, JobStatus::SUCCEEDED) << to_json(job).dump();
+    EXPECT_EQ(job.error.has_value(), false);
+    EXPECT_EQ(dispatches.load(), 1);
+    EXPECT_GT(status_polls.load(), 0);
+    EXPECT_TRUE(manager.store().usage(job.id).has_value());
+    manager.stop();
+    std::error_code ignored;
+    fs::remove_all(root, ignored);
+}
 
 TEST_F(Cluster, AuthenticatedSanitizedNodesAndMetrics) {
     require_status(ApiClient(manager_url).get("/v1/nodes"), 401);

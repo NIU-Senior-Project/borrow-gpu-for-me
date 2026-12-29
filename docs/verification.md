@@ -116,3 +116,32 @@ The final cleaned Release build and separately rebuilt AddressSanitizer build ea
 **24/24 C++ tests with the real no-GPU Podman test enabled and 2/2 CTest entries**. This
 changes only client configuration and test coverage; the hardware boundary above remains
 unchanged.
+
+## Live two-host ROCm acceptance — 2026-12-29
+
+A live deployment connected a manager on `100.80.108.20:18080` (Tailscale) to a rootless
+Podman node on a separate CachyOS host at `100.87.219.33:18081`. The local client logged in
+through its managed `~/.config/bgfm/config.json` and submitted through the Manager without
+connection environment overrides. The node reported one AMD Radeon RX 9070 XT (`gfx1201`,
+16304 MiB) as `amd-0` and remained online through heartbeats.
+
+The digest-pinned `docker.io/rocm/dev-ubuntu-22.04` image received only `/dev/kfd` and
+`/dev/dri/renderD128`. Its job compiled a HIP kernel for `gfx1201`, executed it on the GPU,
+and produced `HIP_VECTOR_ADD_PASS value=42`. The successful job was
+`job_4fbfbc2a019fab49b572f710202b53e6`, with `status=SUCCEEDED`, `runtime_ms=1300`, two
+artifacts and a zero-priced usage record. The local client downloaded both artifacts and
+independently verified their SHA-256 digests; `rocminfo.txt` contains `gfx1201` and
+`hip-result.txt` contains the kernel result. No `bgfm-*` workload container remained.
+
+The first live attempt (`job_cc094bc62965eead77bb9f1ed2f82129`) executed the kernel but
+exposed a manager race: an assigned job acknowledged as `QUEUED` was redispatched instead
+of polled, saw its own GPU reservation as unavailable, and was incorrectly failed at the
+queue deadline. A deterministic HTTP-node regression now holds the assigned response in
+`QUEUED` beyond that deadline before reporting success. The fix polls assigned queue states
+and prevents their redispatch/queue expiry; the second live job above then passed end to
+end. Release and AddressSanitizer builds both passed **25/25 C++ tests with real no-GPU
+Podman enabled and 2/2 CTest entries** before the successful deployment retry.
+
+This verifies one real GPU mapping and ROCm/HIP execution path on this host/image pair.
+Multi-GPU assignment isolation and other GPU models, images or runtimes remain outside the
+scope of this single-device acceptance.
