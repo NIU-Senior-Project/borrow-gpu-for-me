@@ -73,3 +73,30 @@ Hardware record at the time of testing: `/dev/kfd` exists, `podman` is not insta
 backend and its cleanup paths are implemented, but the runtime/hardware acceptance
 checklist in `operations.md` remains a machine-specific deployment step. Fake execution
 validates only the control plane and deterministic failure behavior.
+
+## Real Podman, no-GPU follow-up — 2026-12-29
+
+After Podman was installed, the non-GPU runtime checks were executed on the host with:
+
+- Podman `6.2.1`, rootless `true`, OCI runtime `crun 1.32`, cgroup v2 with systemd;
+- `docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea`;
+- no `--device` argument and no CUDA/ROCm runtime or GPU workload.
+
+A direct policy probe passed: `cpu.max=50000 100000`, `memory.max=268435456`,
+`pids.max=64`, loopback-only networking, zero effective capabilities,
+`NoNewPrivs=1`, read-only rootfs, noexec tmpfs and a writable `/work` artifact mount.
+
+The opt-in `PodmanReal.NoGpuPolicyAndLifecycle` test then exercised the project's actual
+`PodmanRunner`: successful execution and artifact output, propagated exit 7, a one-second
+execution timeout, cancellation after the workload became ready, and explicit absence of
+every named container afterward. Full regression results with that test enabled were
+**22/22 C++ tests and 2/2 CTest entries**, also reproduced under AddressSanitizer.
+
+This follow-up found and fixed two real defects before the passing run: a 71/72-byte SHA
+digest validation error and forced cleanup timing out before `podman rm -f` removed the
+workload. Cleanup now uses `rm -f -t 0`, allows synchronous cleanup time, and verifies
+container absence rather than equating CLI termination with workload termination.
+
+**Still unverified:** physical GPU device mapping, isolation between allocated GPUs, and
+any CUDA/ROCm execution. The installed host GPU was explicitly treated as incompatible
+with ROCm, so no claim of GPU runtime acceptance is made.

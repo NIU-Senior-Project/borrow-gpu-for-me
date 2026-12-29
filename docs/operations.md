@@ -33,6 +33,22 @@ model approval before executing hostile workloads.
 The fake backend has no GPU or container semantics. Its purpose is control-plane and
 failure-path testing only.
 
+A separate opt-in test exercises the real Podman runner without assigning a GPU. It needs
+a local digest-pinned image containing `/bin/bash` and verifies rootless preflight,
+read-only rootfs, empty effective capabilities, no-new-privileges, network isolation,
+cgroup limits, artifacts, non-zero exit, forced timeout cleanup and cancellation cleanup:
+
+```bash
+podman pull docker.io/library/debian:13-slim
+DIGEST=$(podman image inspect docker.io/library/debian:13-slim --format '{{.Digest}}')
+BGFM_PODMAN_TEST_IMAGE="docker.io/library/debian@${DIGEST}" \
+  ./build/bgfm-tests --gtest_filter=PodmanReal.NoGpuPolicyAndLifecycle
+```
+
+Without `BGFM_PODMAN_TEST_IMAGE`, this hardware/runtime-dependent test is skipped.
+Passing it validates Podman behavior only; it does not validate GPU mapping or any
+CUDA/ROCm workload.
+
 ## Retention
 
 Manager state and node job directories have independent retention settings. Cleanup

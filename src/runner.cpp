@@ -137,7 +137,7 @@ public:
         const auto started = now_ms();
         const auto sandbox = fs::absolute(job_directory / "sandbox");
         const std::string name = container_name(job);
-        run_capture({policy_.podman_binary, "rm", "-f", name}, std::chrono::seconds(2));
+        stop(job);
         if (cancel_requested.load()) return RunResult{-1, true, false, "", now_ms() - started};
 
         std::vector<std::string> arguments{policy_.podman_binary, "run", "--rm",
@@ -270,8 +270,21 @@ public:
     }
 
     void stop(const JobRecord& job) override {
-        run_capture({policy_.podman_binary, "rm", "-f", container_name(job)},
-                    std::chrono::seconds(3));
+        // A sub-second outer timeout would kill only the Podman CLI while the
+        // workload survived. Disable the graceful stop wait and allow cleanup
+        // enough time to finish before reporting timeout/cancellation.
+        const auto name = container_name(job);
+        run_capture({policy_.podman_binary, "rm", "-f", "-t", "0", name},
+                    std::chrono::seconds(15));
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            const auto exists = run_capture({policy_.podman_binary, "container", "exists", name},
+                                            std::chrono::seconds(2));
+            if (exists.exit_code == 1) return;
+            if (exists.exit_code != 0)
+                throw std::runtime_error("cannot verify Podman container cleanup: " + exists.output);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        throw std::runtime_error("Podman container still exists after forced cleanup: " + name);
     }
 
 private:
@@ -290,7 +303,7 @@ void validate_image_policy(const RunnerPolicy& policy, const std::string& image)
     }
     if (policy.require_image_digest) {
         const auto marker = image.rfind("@sha256:");
-        if (marker == std::string::npos || image.size() - marker != 71 ||
+        if (marker == std::string::npos || image.size() - marker != 72 ||
             !std::all_of(image.begin() + marker + 8, image.end(), [](unsigned char c) {
                 return std::isxdigit(c);
             })) {
