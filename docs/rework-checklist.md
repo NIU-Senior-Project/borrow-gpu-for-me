@@ -12,11 +12,11 @@
 
 ## Stage 2 — verified core
 
-- [ ] Implement durable Manager, authenticated routing and polling/reconciliation.
-- [ ] Implement Node Agent registration, heartbeat and restart recovery.
-- [ ] Implement allocation, supervisor, timeout, cancellation and exit propagation.
-- [ ] Implement direct-argv Podman backend and deterministic Fake backend.
-- [ ] Test all core success and failure paths over real HTTP sockets.
+- [x] Implement durable Manager, authenticated routing and polling/reconciliation.
+- [x] Implement Node Agent registration, heartbeat and restart recovery.
+- [x] Implement allocation, supervisor, timeout, cancellation and exit propagation.
+- [x] Implement direct-argv Podman backend and deterministic Fake backend.
+- [x] Test all core success and failure paths over real HTTP sockets.
 
 ## Stage 3 — product and acceptance
 
