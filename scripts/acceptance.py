@@ -46,7 +46,9 @@ def main():
     manager = None
     node = None
     checks = []
-    with tempfile.TemporaryDirectory(prefix="bgfm-acceptance-", dir="/tmp/opencode") as temporary:
+    # Respect TMPDIR on CI and developer machines; never require an
+    # agent-specific directory such as /tmp/opencode to exist.
+    with tempfile.TemporaryDirectory(prefix="bgfm-acceptance-") as temporary:
         root = Path(temporary)
         manager_port = free_port()
         manager_url = f"http://127.0.0.1:{manager_port}"
