@@ -11,3 +11,5 @@ target/
 *.local.json
 data/
 acceptance-data/
+__pycache__/
+*.pyc

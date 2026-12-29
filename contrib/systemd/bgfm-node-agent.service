@@ -1,0 +1,24 @@
+[Unit]
+Description=borrow-gpu-for-me node agent
+After=network-online.target
+Wants=network-online.target
+# The Manager may be remote; do not require a co-located Manager unit.
+
+[Service]
+Type=simple
+User=bgfm
+Group=bgfm
+Environment=BGFM_NODE_CONFIG=/etc/bgfm/node.json
+ExecStart=/usr/local/bin/bgfm-node-agent
+WorkingDirectory=/var/lib/bgfm/node
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bgfm/node
+# GPU and rootless Podman access are host-specific; validate the operations
+# checklist instead of assuming that this generic unit grants device access.
+
+[Install]
+WantedBy=multi-user.target

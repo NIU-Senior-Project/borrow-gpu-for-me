@@ -25,3 +25,38 @@ TEST(Store, PersistsAndIsolatesIdempotencyKeys) {
     }
     fs::remove_all(directory);
 }
+
+TEST(Store, FailedPersistenceRollsBackVisibleMemoryAndPreservesSnapshot) {
+    const auto directory = fs::temp_directory_path() / ("bgfm-store-rollback-" + random_hex(8));
+    Store store(directory);
+    JobRecord original;
+    original.id = "job_0123456789abcdef0123456789abcdef";
+    original.owner_id = "alice";
+    original.spec.image = "fake";
+    original.spec.script = "original";
+    store.put_job(original);
+
+    store.mutate_job(original.id, [](JobRecord& job) { job.spec.script = "before-failure"; });
+    const auto backup = directory / "state.backup";
+    const auto snapshot = directory / "state.json";
+    fs::rename(snapshot, backup);
+    fs::create_directory(snapshot);
+
+    JobRecord rejected = original;
+    rejected.id = "job_fedcba9876543210fedcba9876543210";
+    rejected.spec.script = "must-not-be-visible";
+    EXPECT_THROW(store.put_job(rejected), std::runtime_error);
+    EXPECT_FALSE(store.job(rejected.id));
+    EXPECT_THROW(store.mutate_job(original.id,
+        [](JobRecord& job) { job.spec.script = "also-rolled-back"; }), std::runtime_error);
+    ASSERT_TRUE(store.job(original.id));
+    EXPECT_EQ(store.job(original.id)->spec.script, "before-failure");
+
+    fs::remove(snapshot);
+    fs::rename(backup, snapshot);
+    Store reloaded(directory);
+    ASSERT_TRUE(reloaded.job(original.id));
+    EXPECT_EQ(reloaded.job(original.id)->spec.script, "before-failure");
+    EXPECT_FALSE(reloaded.job(rejected.id));
+    fs::remove_all(directory);
+}

@@ -204,43 +204,56 @@ public:
             _exit(127);
         }
         close(output_pipe[1]);
-        log_sink("podman runner started; container=" + name + "\n");
         int status = 0;
         bool done = false;
         bool timed_out = false;
         bool canceled = false;
         bool stop_requested = false;
-        const auto absolute_deadline = std::chrono::system_clock::from_time_t(0) +
-            std::chrono::milliseconds(job.deadline_at_ms);
-        while (true) {
-            pollfd descriptor{output_pipe[0], POLLIN, 0};
-            const int ready = poll(&descriptor, 1, 25);
-            if (ready > 0 && (descriptor.revents & (POLLIN | POLLHUP))) {
-                std::array<char, 4096> buffer{};
-                const auto count = read(output_pipe[0], buffer.data(), buffer.size());
-                if (count > 0) log_sink(std::string(buffer.data(), static_cast<std::size_t>(count)));
-            }
-            const pid_t waited = waitpid(pid, &status, WNOHANG);
-            if (waited == pid) {
-                done = true;
-                // Drain bytes already written to the pipe before closing it.
-                while (true) {
+        try {
+            log_sink("podman runner started; container=" + name + "\n");
+            const auto absolute_deadline = std::chrono::system_clock::from_time_t(0) +
+                std::chrono::milliseconds(job.deadline_at_ms);
+            while (true) {
+                pollfd descriptor{output_pipe[0], POLLIN, 0};
+                const int ready = poll(&descriptor, 1, 25);
+                if (ready > 0 && (descriptor.revents & (POLLIN | POLLHUP))) {
                     std::array<char, 4096> buffer{};
                     const auto count = read(output_pipe[0], buffer.data(), buffer.size());
-                    if (count <= 0) break;
-                    log_sink(std::string(buffer.data(), static_cast<std::size_t>(count)));
+                    if (count > 0) log_sink(std::string(buffer.data(), static_cast<std::size_t>(count)));
                 }
-                break;
+                const pid_t waited = waitpid(pid, &status, WNOHANG);
+                if (waited == pid) {
+                    done = true;
+                    // Drain bytes already written to the pipe before closing it.
+                    while (true) {
+                        std::array<char, 4096> buffer{};
+                        const auto count = read(output_pipe[0], buffer.data(), buffer.size());
+                        if (count <= 0) break;
+                        log_sink(std::string(buffer.data(), static_cast<std::size_t>(count)));
+                    }
+                    break;
+                }
+                if (waited < 0 && errno != EINTR)
+                    throw std::runtime_error("cannot monitor Podman child process");
+                if (!stop_requested &&
+                    (cancel_requested.load() || std::chrono::system_clock::now() >= absolute_deadline)) {
+                    timed_out = !cancel_requested.load();
+                    canceled = cancel_requested.load();
+                    stop_requested = true;
+                    stop(job);
+                    kill(-pid, SIGKILL);
+                    kill(pid, SIGKILL);
+                }
             }
-            if (!stop_requested &&
-                (cancel_requested.load() || std::chrono::system_clock::now() >= absolute_deadline)) {
-                timed_out = !cancel_requested.load();
-                canceled = cancel_requested.load();
-                stop_requested = true;
-                stop(job);
-                kill(-pid, SIGKILL);
-                kill(pid, SIGKILL);
-            }
+        } catch (...) {
+            // A failed log/artifact sink must never orphan the named container.
+            try { stop(job); } catch (...) {}
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            close(output_pipe[0]);
+            while (!done && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            done = true;
+            throw;
         }
         close(output_pipe[0]);
         if (!done) waitpid(pid, &status, 0);

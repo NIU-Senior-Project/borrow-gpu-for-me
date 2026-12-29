@@ -158,8 +158,9 @@ JobRecord NodeSupervisor::submit(JobRecord job) {
         std::lock_guard<std::mutex> lock(entries_mutex_);
         const auto existing = entries_.find(job.id);
         if (existing != entries_.end()) {
-            if (json(existing->second->job.spec) != json(job.spec))
-                throw SupervisorError("JOB_ID_CONFLICT", "job ID was reused with a different specification");
+            if (json(existing->second->job.spec) != json(job.spec) ||
+                existing->second->job.owner_id != job.owner_id)
+                throw SupervisorError("JOB_ID_CONFLICT", "job ID was reused with a different owner or specification");
             return existing->second->job;
         }
     }
@@ -232,11 +233,18 @@ JobRecord NodeSupervisor::submit(JobRecord job) {
         try {
             run_job(entry, selected);
         } catch (const std::exception& error) {
-            finish(*entry, JobStatus::FAILED,
-                   ApiError{"SUPERVISOR_FAILURE", error.what(), true});
+            try {
+                finish(*entry, JobStatus::FAILED,
+                       ApiError{"SUPERVISOR_FAILURE", error.what(), true});
+            } catch (...) {
+                // finish updates memory before persistence; never escape a detached worker.
+            }
         } catch (...) {
-            finish(*entry, JobStatus::FAILED,
-                   ApiError{"SUPERVISOR_FAILURE", "unknown supervisor failure", true});
+            try {
+                finish(*entry, JobStatus::FAILED,
+                       ApiError{"SUPERVISOR_FAILURE", "unknown supervisor failure", true});
+            } catch (...) {
+            }
         }
         {
             std::lock_guard<std::mutex> lock(workers_mutex_);
@@ -638,22 +646,26 @@ int NodeService::start() {
 void NodeService::heartbeat_loop() {
     int cycles = 0;
     while (!stopping_.load()) {
-        std::string id, token;
-        {
-            std::lock_guard<std::mutex> lock(identity_mutex_);
-            id = node_id_;
-            token = node_token_;
+        try {
+            std::string id, token;
+            {
+                std::lock_guard<std::mutex> lock(identity_mutex_);
+                id = node_id_;
+                token = node_token_;
+            }
+            const auto response = ApiClient(config_.manager_url, token).post(
+                "/v1/nodes/" + id + "/heartbeat", json::object());
+            if (response.network_ok && response.status == 200) {
+                heartbeat_failures_ = 0;
+                ready_.store(true);
+            } else if (++heartbeat_failures_ >= 3) {
+                ready_.store(false);
+            }
+            if (++cycles % 100 == 0)
+                supervisor_.prune(now_ms() - config_.retention_seconds * 1000);
+        } catch (...) {
+            if (++heartbeat_failures_ >= 3) ready_.store(false);
         }
-        const auto response = ApiClient(config_.manager_url, token).post(
-            "/v1/nodes/" + id + "/heartbeat", json::object());
-        if (response.network_ok && response.status == 200) {
-            heartbeat_failures_ = 0;
-            ready_.store(true);
-        } else if (++heartbeat_failures_ >= 3) {
-            ready_.store(false);
-        }
-        if (++cycles % 100 == 0)
-            supervisor_.prune(now_ms() - config_.retention_seconds * 1000);
         const auto delay = std::max<std::int64_t>(100, lease_ms_ / 3);
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay);
         while (!stopping_.load() && std::chrono::steady_clock::now() < end)

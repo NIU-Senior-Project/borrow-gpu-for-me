@@ -20,12 +20,12 @@
 
 ## Stage 3 — product and acceptance
 
-- [ ] Non-interactive CLI: nodes, submit/run, jobs/status, logs, cancel, artifacts,
+- [x] Non-interactive CLI: nodes, submit/run, jobs/status, logs, cancel, artifacts,
       download, usage, owner pricing and drain.
-- [ ] Owner-oriented usage output and administrator aggregate metrics.
-- [ ] Protected configuration examples and service templates.
-- [ ] Automated CLI-to-Manager-to-Node end-to-end acceptance.
-- [ ] Clean build, tests, acceptance, leftover-process/state audit and hardware
+- [x] Owner-oriented usage output and administrator aggregate metrics.
+- [x] Protected configuration examples and service templates.
+- [x] Automated CLI-to-Manager-to-Node end-to-end acceptance.
+- [x] Clean build, tests, acceptance, leftover-process/state audit and hardware
       capability record.
 
 Completion requires checked evidence for every item; Fake execution is explicitly not

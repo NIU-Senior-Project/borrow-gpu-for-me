@@ -131,7 +131,10 @@ void ManagerService::install_routes() {
     server_.Get("/healthz", [](const httplib::Request&, httplib::Response& response) {
         send_json(response, 200, json{{"status", "ok"}});
     });
-    server_.Get("/readyz", [](const httplib::Request&, httplib::Response& response) {
+    server_.Get("/readyz", [this](const httplib::Request&, httplib::Response& response) {
+        if (!background_healthy_.load())
+            return send_json(response, 503, json{{"status", "not_ready"},
+                                                  {"reason", "background reconciliation failure"}});
         send_json(response, 200, json{{"status", "ready"}, {"schema_version", 1}});
     });
 
@@ -164,7 +167,8 @@ void ManagerService::install_routes() {
             node.devices = body.at("devices").get<std::vector<GpuDevice>>();
             if (node.name.empty() || node.name.size() > 128 || node.owner_id.empty() ||
                 node.owner_id.size() > 128 || node.devices.empty() || node.devices.size() > 64 ||
-                node.price_micros_per_hour < 0 || node.currency.size() != 3 ||
+                node.price_micros_per_hour < 0 ||
+                node.price_micros_per_hour > MAX_PRICE_MICROS_PER_HOUR || node.currency.size() != 3 ||
                 !std::all_of(node.currency.begin(), node.currency.end(), [](unsigned char c) {
                     return c >= 'A' && c <= 'Z';
                 })) return send_error(response, 400, "INVALID_NODE", "invalid node identity, money, or capability data");
@@ -227,7 +231,8 @@ void ManagerService::install_routes() {
             const auto body = json::parse(request.body);
             if (body.contains("price_micros_per_hour")) {
                 const auto price = body.at("price_micros_per_hour").get<std::int64_t>();
-                if (price < 0) return send_error(response, 400, "INVALID_PRICE", "price must not be negative");
+                if (price < 0 || price > MAX_PRICE_MICROS_PER_HOUR)
+                    return send_error(response, 400, "INVALID_PRICE", "price is outside the supported range");
             }
             if (body.contains("currency")) {
                 const auto currency = body.at("currency").get<std::string>();
@@ -542,10 +547,16 @@ void ManagerService::finalize_usage(const JobRecord& job) {
 void ManagerService::background_loop() {
     int cycles = 0;
     while (!stopping_.load()) {
-        dispatch_once();
-        poll_once();
-        if (++cycles % 100 == 0)
-            store_.prune_terminal(now_ms() - config_.retention_seconds * 1000);
+        try {
+            dispatch_once();
+            poll_once();
+            if (++cycles % 100 == 0)
+                store_.prune_terminal(now_ms() - config_.retention_seconds * 1000);
+        } catch (...) {
+            // Health can remain live while storage reconciliation is unavailable,
+            // but readiness must fail closed instead of silently stopping work.
+            background_healthy_.store(false);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(config_.poll_interval_ms));
     }
 }
@@ -573,6 +584,7 @@ int ManagerService::start() {
         : (server_.bind_to_port(config_.bind_host, config_.bind_port) ? config_.bind_port : 0);
     if (bound_port_ <= 0) throw std::runtime_error("cannot bind manager listener");
     stopping_.store(false);
+    background_healthy_.store(true);
     server_thread_ = std::thread([this] { server_.listen_after_bind(); });
     bool reachable = false;
     for (int attempt = 0; attempt < 100 && !reachable; ++attempt) {

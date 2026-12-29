@@ -254,8 +254,9 @@ void validate_job_spec(const JobSpec& spec) {
         throw std::invalid_argument("max_runtime_seconds must be between 1 and 86400");
     if (spec.queue_timeout_seconds < 1 || spec.queue_timeout_seconds > 86400)
         throw std::invalid_argument("queue_timeout_seconds must be between 1 and 86400");
-    if (spec.max_price_micros_per_hour < 0)
-        throw std::invalid_argument("max_price_micros_per_hour must not be negative");
+    if (spec.max_price_micros_per_hour < 0 ||
+        spec.max_price_micros_per_hour > MAX_PRICE_MICROS_PER_HOUR)
+        throw std::invalid_argument("max_price_micros_per_hour is outside the supported range");
     if (spec.target_node.size() > 64) throw std::invalid_argument("target_node is invalid");
 }
 

@@ -30,7 +30,8 @@ add_library(bgfm_core
 )
 target_include_directories(bgfm_core PUBLIC include)
 target_link_libraries(bgfm_core PUBLIC httplib::httplib nlohmann_json::nlohmann_json
-    OpenSSL::Crypto Threads::Threads)
+    OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+target_compile_definitions(bgfm_core PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
 target_compile_options(bgfm_core PRIVATE -Wall -Wextra)
 
 add_executable(bgfm-manager src/manager_main.cpp)
@@ -51,10 +52,16 @@ if(BUILD_TESTING)
     add_executable(bgfm-tests
         test/types_test.cpp
         test/store_test.cpp
+        test/runner_test.cpp
         test/integration_test.cpp
     )
     target_link_libraries(bgfm-tests PRIVATE bgfm_core GTest::gtest_main)
     target_compile_options(bgfm-tests PRIVATE -Wall -Wextra)
     add_test(NAME bgfm-tests COMMAND bgfm-tests)
-    set_tests_properties(bgfm-tests PROPERTIES TIMEOUT 60)
+    set_tests_properties(bgfm-tests PROPERTIES TIMEOUT 90)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME bgfm-cli-acceptance
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/acceptance.py
+                --build-dir ${CMAKE_BINARY_DIR})
+    set_tests_properties(bgfm-cli-acceptance PROPERTIES TIMEOUT 90)
 endif()

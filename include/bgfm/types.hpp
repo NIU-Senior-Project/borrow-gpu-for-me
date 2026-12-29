@@ -10,6 +10,7 @@
 
 namespace bgfm {
 using nlohmann::json;
+constexpr std::int64_t MAX_PRICE_MICROS_PER_HOUR = 1000000000000000LL;
 
 enum class JobStatus {
     QUEUED,

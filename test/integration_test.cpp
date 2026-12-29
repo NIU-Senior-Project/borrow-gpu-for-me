@@ -296,6 +296,42 @@ TEST_F(Cluster, LostNodeProducesExplicitTerminalStateAndUsage) {
     EXPECT_GE(usage.json().at("runtime_ms").get<std::int64_t>(), 0);
 }
 
+TEST(ManagerReadiness, PersistentBackgroundFailureCannotRemainReady) {
+    const auto root = fs::temp_directory_path() / ("bgfm-readiness-" + random_hex(8));
+    ManagerConfig config;
+    config.bind_port = 0;
+    config.state_directory = (root / "manager").string();
+    config.poll_interval_ms = 20;
+    config.users = {{"alice", "alice-token-0123456789", {"user"}}};
+    ManagerService manager(config);
+    manager.start();
+    ApiClient client(manager.base_url(), "alice-token-0123456789");
+    require_status(client.get("/readyz"), 200);
+    auto value = spec();
+    value.queue_timeout_seconds = 1;
+    require_status(client.post("/v1/jobs", json(value), "readiness-storage-test"), 202);
+
+    const auto snapshot = root / "manager" / "state.json";
+    const auto backup = root / "manager" / "state.backup";
+    fs::rename(snapshot, backup);
+    fs::create_directory(snapshot);
+    bool not_ready = false;
+    for (int attempt = 0; attempt < 200 && !not_ready; ++attempt) {
+        const auto ready = client.get("/readyz");
+        ASSERT_TRUE(ready.network_ok) << ready.body;
+        not_ready = ready.status == 503;
+        if (!not_ready) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(not_ready);
+    manager.stop();
+    fs::remove(snapshot);
+    fs::rename(backup, snapshot);
+    Store reloaded(config.state_directory);
+    ASSERT_EQ(reloaded.jobs().size(), 1);
+    EXPECT_EQ(reloaded.jobs()[0].status, JobStatus::QUEUED);
+    fs::remove_all(root);
+}
+
 TEST(NodeRecovery, UnfinishedPersistedMetadataBecomesFailed) {
     const auto root = fs::temp_directory_path() / ("bgfm-recovery-" + random_hex(8));
     JobRecord job;

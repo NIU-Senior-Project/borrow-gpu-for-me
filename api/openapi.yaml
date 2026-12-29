@@ -12,7 +12,8 @@ paths:
   /readyz:
     get:
       responses:
-        '200': {description: Manager storage is ready}
+        '200': {description: Manager storage and background reconciliation are ready}
+        '503': {description: A background reconciliation failure requires operator attention}
   /v1/nodes:
     get:
       security: [{bearerAuth: []}]
@@ -51,9 +52,11 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/JobSpec'}
       responses:
+        '200': {description: Existing job returned for a repeated idempotency key}
         '202': {description: Persistent job record with QUEUED state}
         '400': {ref: '#/components/responses/BadRequest'}
         '401': {ref: '#/components/responses/Unauthorized'}
+        '409': {description: The same idempotency key was used with different content}
     get:
       security: [{bearerAuth: []}]
       responses:
@@ -131,7 +134,7 @@ components:
         target_node: {type: string, default: ''}
         max_runtime_seconds: {type: integer, minimum: 1, maximum: 86400}
         queue_timeout_seconds: {type: integer, minimum: 1, maximum: 86400, default: 300}
-        max_price_micros_per_hour: {type: integer, format: int64, minimum: 0}
+        max_price_micros_per_hour: {type: integer, format: int64, minimum: 0, maximum: 1000000000000000}
     Error:
       type: object
       required: [code, message, retryable]

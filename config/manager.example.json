@@ -1,0 +1,15 @@
+{
+  "bind_host": "127.0.0.1",
+  "bind_port": 8080,
+  "state_directory": "./data/manager",
+  "join_token": "REPLACE_WITH_AT_LEAST_32_RANDOM_BYTES_FOR_NODE_JOIN",
+  "users": [
+    {"id": "alice", "token": "REPLACE_WITH_RANDOM_ALICE_TOKEN", "roles": ["user"]},
+    {"id": "admin", "token": "REPLACE_WITH_RANDOM_ADMIN_TOKEN", "roles": ["admin"]}
+  ],
+  "heartbeat_lease_ms": 5000,
+  "lost_after_ms": 12000,
+  "poll_interval_ms": 100,
+  "retention_seconds": 86400,
+  "allow_insecure_remote_http": false
+}

@@ -1,0 +1,33 @@
+{
+  "manager_url": "http://127.0.0.1:8080",
+  "bind_host": "127.0.0.1",
+  "bind_port": 8081,
+  "state_directory": "./data/node",
+  "node_name": "rocm-node-1",
+  "owner_id": "alice",
+  "join_token": "REPLACE_WITH_THE_SAME_RANDOM_NODE_JOIN_TOKEN",
+  "devices": [
+    {"id": "amd-0", "vendor": "AMD", "model": "REPLACE_WITH_EXACT_MODEL", "memory_mb": 16384, "render_node": "/dev/dri/renderD128"}
+  ],
+  "runner": {
+    "backend": "podman",
+    "podman_binary": "podman",
+    "require_rootless": true,
+    "require_isolated_runtime": false,
+    "require_image_digest": true,
+    "allowed_image_prefixes": ["docker.io/rocm/"],
+    "runtime": "",
+    "cpu_limit": "4.0",
+    "memory_limit": "16g",
+    "pids_limit": "512",
+    "tmpfs_limit": "256m"
+  },
+  "max_log_bytes": 1048576,
+  "max_artifact_files": 16,
+  "max_artifact_file_bytes": 10485760,
+  "max_artifact_total_bytes": 20971520,
+  "retention_seconds": 86400,
+  "initial_price_micros_per_hour": 0,
+  "currency": "USD",
+  "allow_insecure_remote_http": false
+}

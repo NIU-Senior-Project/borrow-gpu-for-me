@@ -1,0 +1,18 @@
+{
+  "manager_url": "http://127.0.0.1:8080",
+  "bind_host": "127.0.0.1",
+  "bind_port": 8081,
+  "state_directory": "./data/node",
+  "node_name": "fake-development-node",
+  "owner_id": "alice",
+  "join_token": "REPLACE_WITH_THE_SAME_RANDOM_NODE_JOIN_TOKEN",
+  "devices": [
+    {"id": "fake-gpu-0", "vendor": "AMD", "model": "Control-plane test GPU", "memory_mb": 8192, "render_node": "/dev/null"}
+  ],
+  "runner": {"backend": "fake", "fake_delay_ms": 50},
+  "max_log_bytes": 1048576,
+  "retention_seconds": 86400,
+  "initial_price_micros_per_hour": 0,
+  "currency": "USD",
+  "allow_insecure_remote_http": false
+}

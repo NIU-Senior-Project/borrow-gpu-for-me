@@ -65,6 +65,7 @@ private:
     std::thread server_thread_;
     std::thread background_thread_;
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> background_healthy_{true};
     int bound_port_ = 0;
     mutable std::mutex audit_mutex_;
     std::mutex submission_mutex_;

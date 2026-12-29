@@ -1,202 +1,132 @@
 # borrow-gpu-for-me
 
-`borrow-gpu-for-me` 是一個以 C++ CLI 實作的 GPU 借用原型，目標是讓節點可以註冊可借出的 GPU，並讓借用端提交腳本到目標節點執行。
+`borrow-gpu-for-me` v1 是一套私有 GPU 共享叢集原型，包含持久化 Manager、
+Node Agent 與非互動式 CLI。借用者可依 GPU 數量、vendor、型號、VRAM 與價格上限
+提交腳本；節點以實際裝置 allocation 執行，提供可恢復的狀態、增量 logs、取消、
+artifact 下載與 usage ledger。
 
-## 目前進度（2026-03-09）
+> **安全邊界：**v1 假設使用者及工作負載受到叢集管理者信任。CPU／RAM／PID／網路等
+> 限制用來降低意外資源耗盡，**不把一般 Podman 容器及 GPU 存取宣稱為可抵抗敵意
+> 原生程式的隔離邊界**。公開多租戶部署前，必須另行評估並驗證 GPU 相容的強隔離
+> runtime。設計契約見 [`docs/architecture.md`](docs/architecture.md)。
 
-目前主流程已可跑通到「提交任務並輪詢結果」：
+## 元件
 
-- 已實作：GPU 支援檢查（NVIDIA/AMD）、GPU 型號偵測、節點註冊、線上節點查詢
-- 已實作：借用端選擇目標節點、讀取本地腳本內容、提交工作到 Manager
-- 已實作：提供端在註冊成功後啟動 Job Listener（`8081`），以 `podman` 非同步執行容器任務並提供狀態查詢
-- 已驗證：`ctest --test-dir build --output-on-failure`，目前 `1/1` 測試通過
+- **`bgfm-manager`**：使用者認證授權、節點 registry／heartbeat lease、排程、任務
+  持久化、狀態輪詢、故障恢復、定價快照與 usage ledger。
+- **`bgfm-node-agent`**：節點註冊、每節點專用憑證、GPU allocator、Job Supervisor、
+  Podman/Fake backend、私有 logs 與 artifacts。
+- **`bgfm`**：`nodes/jobs/submit/run/status/wait/logs/cancel/artifacts/download/
+  usage/price/drain/metrics` 命令；提交後可用 job ID 重新接入。
 
-仍在原型階段：
+舊版手刻 HTTP／JSON、互動式 server、`/tmp/*.done` 狀態及未使用的 proto 已移除。
+採用 cpp-httplib、nlohmann/json 與 OpenSSL；HTTP body framing、JSON escaping 及
+常見 timeout 由明確元件負責。
 
-- 任務排程、認證授權、錯誤復原、可觀測性等仍待完整化
+## 建置與測試
 
-## 系統需求
-
-### 基本開發環境
-
-- CMake >= 3.20
-- C++17 編譯器（GCC/Clang）
-- Git
-
-### 提供端（Upload GPU Resource）
-
-程式會檢查以下工具是否存在：
-
-- `podman`
-- `ssh`
-- `scp`
-
-GPU 偵測相關工具（依硬體擇一）：
-
-- NVIDIA: `nvidia-smi`（以及 `nvcc` 供工具檢查）
-- AMD: `rocm-smi`
-
-## 安裝與編譯
+需求：Linux、CMake >= 3.20、C++17 編譯器、OpenSSL development files、Git、Python 3。
+CMake 會下載 pinned revisions 的 HTTP/JSON/test dependencies。
 
 ```bash
-git clone https://github.com/NIU-Senior-Project/borrow-gpu-for-me.git
-cd borrow-gpu-for-me
-cmake -B build
-cmake --build build --config Release
-```
-
-可選安裝：
-
-```bash
-cmake --install build --config Release
-```
-
-## 測試
-
-```bash
+sudo apt-get install -y build-essential cmake git libssl-dev python3  # Debian/Ubuntu
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
 ```
 
-目前測試涵蓋：
-
-- 容器指令字串組裝（`podman pull` / `podman run`）
-- 腳本檔案驗證（`push` 模組）
-- GPU 偵測與註冊流程 smoke test
-
-## 使用方式
-
-### 啟動程式
+真正的三執行檔端到端驗收（使用明確標示的 Fake backend）：
 
 ```bash
-./build/borrow-gpu-for-me
+python3 scripts/acceptance.py --build-dir build
 ```
 
-### 互動式選單
+此腳本會驗證註冊、idempotent submit、logs、artifact hash、usage、跨使用者隔離、
+非零 exit、timeout、cancel、drain、CLI run、乾淨關機與 Manager 重啟後的持久紀錄。
+Fake backend **沒有**執行容器，也不代表實體 GPU 驗證通過。
 
-啟動後可選：
+## 快速啟動開發用 Fake 節點
 
-1. `Upload GPU Resource (Register & Listen)`
-2. `Browse and Borrow GPU Resource (Send Job)`
-
-### 模式 1: Upload GPU Resource（提供資源）
-
-流程：
-
-1. 檢查本機 GPU 支援
-2. 檢查必要工具（`podman`/`ssh`/`scp`）
-3. 偵測 GPU 型號
-4. 輸入 Manager IP 與本機 Node IP
-5. 註冊成功後啟動 Listener 監聽 `8081`
-
-### 模式 2: Browse and Borrow GPU Resource（借用資源）
-
-流程：
-
-1. 輸入 Manager IP
-2. 取得並顯示線上節點
-3. 輸入目標 Node IP
-4. 輸入腳本檔案路徑
-5. 提交任務，持續輪詢並輸出遠端執行結果
-
-腳本可參考：
-
-- `batch/cuda.sh`
-- `batch/hip.sh`
-- `batch/cuda/mnist.sh`
-- `batch/hip/mnist.sh`
-
-## Node Manager API 假設
-
-目前客戶端假設 Manager 監聽 `8080`，支援：
-
-- `POST /register`：註冊節點（body: `ip`, `gpu_model`）
-- `GET /nodes`：查詢線上節點
-- `POST /submit_job`：提交任務（body: `target_node`, `container`, `script`）
-- `GET /job_status?id=<job_id>&node=<node_ip>`：查詢任務狀態與輸出
-
-同時假設 Manager 會轉送到節點端 Listener（`8081`）介面：
-
-- `POST /`：提交容器與腳本
-- `GET /status?id=<job_id>`：查詢任務輸出與完成狀態
-
-若你的後端 API 格式不同，請同步調整 `src/register.cpp`、`src/request.cpp` 與 `src/job.cpp`。
-
-## 設定檔
-
-程式會從執行目錄下的 `.config` 檔案載入設定。以下是範例內容：
-
-```
-MANAGER_IP=127.0.0.1
-NODE_IP=127.0.0.1
-CONTAINER_IMAGE=docker.io/rocm/dev-ubuntu-24.04:7.2
-```
-
-- `MANAGER_IP`: Node Manager 的 IP 位址。
-- `NODE_IP`: 本機節點的 IP 位址，用於註冊和接收任務。
-- `CONTAINER_IMAGE`: 執行 GPU 任務時使用的預設容器映像。
-
-請確保在執行程式前建立並配置此檔案。
-
-## 認證（AUTH_TOKEN）
-
-三個元件（本 CLI／節點、Node Manager、QtGUI）以共用密鑰做 Bearer Token
-認證，密鑰一律從**環境變數 `AUTH_TOKEN`** 讀取，三方必須設定相同值：
+1. 複製 `config/manager.example.json`、`config/node.fake.example.json` 到 repo 外的
+   私有目錄，並將所有 `REPLACE_...` 換成獨立高強度秘密；node 的 `join_token` 必須
+   與 Manager 相同。設定檔權限設為 `0600`。
+2. 分別啟動：
 
 ```bash
-export AUTH_TOKEN="$(head -c 32 /dev/urandom | base64)"
-./build/borrow-gpu-for-me
+./build/bgfm-manager --config /secure/path/manager.json
+./build/bgfm-node-agent --config /secure/path/node.fake.json
 ```
 
-- 節點端：未帶正確 `Authorization: Bearer <token>` 的請求一律回 `401`。
-- 客戶端：所有對 Manager／節點的請求都會自動帶上該標頭。
-- 若未設定 `AUTH_TOKEN`，程式會印出安全警告並**停用認證**（僅供本機開發）。
-
-### 節點歸屬與價格（提供端）
-
-註冊（模式 1）時會額外從環境變數帶入歸屬與價格資訊：
+3. 用使用者 Token 查詢與提交：
 
 ```bash
-export OWNER="alice"            # 公開顯示名稱
-export OWNER_KEY="alice-secret" # 擁有權秘密，日後改價/註銷須一致
-export PRICE="2.50"             # 上架價格（每小時）
+export BGFM_MANAGER_URL=http://127.0.0.1:8080
+export BGFM_TOKEN='your-user-token'
+
+./build/bgfm nodes
+./build/bgfm submit --file batch/hip.sh --image fake:latest \
+  --timeout 60 --max-price 0
+./build/bgfm jobs
+./build/bgfm status JOB_ID
+./build/bgfm logs JOB_ID --follow
+./build/bgfm artifacts JOB_ID
+./build/bgfm download JOB_ID result.txt --output result.txt
+./build/bgfm usage JOB_ID
 ```
 
-之後只有持有相同 `OWNER_KEY` 的人能對該節點改價／更新狀態／註銷；未設定
-`OWNER_KEY` 則該節點不設保護（相容／dev）。
+`submit` 不等待完成；可用 `wait JOB_ID` 或之後重接。`run` 則提供提交、logs、等待
+的完整流程。可用 `--idempotency-key` 安全重試提交；同 key 不同內容會回 409。
 
-> ⚠️ **公開部署警告**：Bearer Token 走明文 HTTP 會被竊聽／重放。對外公開時，
-> 請在 Manager／節點前面擺一台 TLS 反向代理（如 nginx／caddy）做 HTTPS 終結，
-> 不要直接把 8080／8081 暴露在公網。
+## 執行實體 GPU
 
-## 專案結構
+生產節點只需安裝相容的 GPU driver、rootless Podman 及對應 container device
+integration；不需要 SSH/SCP/NVCC。
 
-```text
-include/   # 標頭檔（GPU、註冊、請求、容器、工具）
-src/       # 核心實作
-test/      # GoogleTest 測試
-batch/     # 範例工作腳本
-proto/     # proto 定義（預留）
-```
+1. 使用 `config/node.podman.example.json`。
+2. 若提供 `devices`，必須精確設定每個穩定 ID、vendor、型號、VRAM 與 AMD render node；
+   未提供時由 agent 做 best-effort 偵測，異質或正式環境建議明確設定。
+3. 預設範例要求 rootless、digest-pinned image 及 registry prefix allowlist。
+4. Podman 傳 argv，不透過 host shell；script 以 `/work/job.sh` 掛載載執行。預設
+   `--network none`、drop capabilities、read-only root、no-new-privileges、CPU／RAM／PID
+   限制及精確裝置映射。
+5. 將一般檔案寫到 `/work/artifacts/<name>`；完成後用 `artifacts`、
+   `download` 擷取。下載會再次驗證 SHA-256。
 
-## 常見問題
+目前實機硬體驗收步驟與平台限制見 [`docs/operations.md`](docs/operations.md)。
+不依賴 CUDA/HIP 範例即視為對應硬體已測試。
 
-### `No GPU support detected`
+## 狀態與失敗語意
 
-- 確認驅動與工具可正常使用（`nvidia-smi` 或 `rocm-smi`）
-- 確認執行環境可存取 GPU
+狀態為 `QUEUED`、`DISPATCHING`、`RUNNING`、`SUCCEEDED`、`FAILED`、`CANCELED`、
+`TIMED_OUT`、`LOST`。結構化 error 區分工作失敗、queue deadline、執行超時及節點失聯。
+不存在的 job 回 404，不會無限回 202。每個終態都保存時間與可用的 artifact metadata。
 
-### `Required server tools are not installed`
+Node 在 heartbeat lease 到期後不會被當作 online；`drain` 可停止新工作但保留既有
+工作。Dispatch 回應不明時，Manager 會向原節點查證，不會立即跨節點重跑同一工作。
 
-- 安裝並確認以下指令可在 PATH 中找到：`podman`、`ssh`、`scp`
+## 價格與 usage
 
-### 註冊或提交工作失敗
+- 價格為整數 **micro-units/hour** 與三字母 currency，不使用浮點金額。
+- `--max-price` 為借用者接受的最高時價；預設 0，只會選免費節點。
+- 調度時保存價格快照，之後改價不影響既有工作。
+- `usage` 記錄 `RUNNING` 毫秒數與向上取整的預估成本，不包含排隊時間。
+- Ledger 是可稽核的使用量預估，**不是金流結帳系統或不可否認證明**。
 
-- 確認 Manager IP/Port 正確（預設 `8080`）
-- 確認網路可通，且 Manager 實作上述 API
+## 認證、TLS 與設定
 
-## 後續方向
+使用者 Token、叢集 join token、每節點 credential 是不同秘密；不同使用者的 job、
+logs、usage、artifacts 皆以 owner scope 授權，跨使用者查詢回 404。Node API 只接受
+該節點專用 credential，不接受使用者 Token。
 
-- 補齊 Manager 與 Node 端協議文件（含錯誤碼）
-- 強化容器映像與腳本安全性檢查
-- 加入非互動式 CLI 參數（CI/CD 友善）
-- 擴充任務排程、資源配額與權限控管
+程式預設僅允許 loopback 明文 HTTP。非 loopback 的明文 listener 會拒絕啟動；
+生產環境應將服務 bind 在私有介面，經可信 HTTPS reverse proxy 對外，並限制內部
+網段，而不是把明文 8080／8081 直接暴露公網。更動此限制需要明確的
+`allow_insecure_remote_http=true`，不代表安全建議。
+
+## 文件
+
+- [`api/openapi.yaml`](api/openapi.yaml)：v1 Manager API contract。
+- [`docs/architecture.md`](docs/architecture.md)：信任、資源、狀態、儲存及計費語意。
+- [`docs/operations.md`](docs/operations.md)：部署、Podman 與硬體驗收。
+- [`docs/verification.md`](docs/verification.md)：實際測試與硬體能力紀錄。
+- [`docs/rework-checklist.md`](docs/rework-checklist.md)：三階段重作驗收表。

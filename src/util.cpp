@@ -330,7 +330,7 @@ CommandResult run_capture(const std::vector<std::string>& argv,
         if (!child_done && std::chrono::steady_clock::now() >= deadline) {
             kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
             child_done = true;
             result.exit_code = 124;
         }
@@ -343,6 +343,26 @@ CommandResult run_capture(const std::vector<std::string>& argv,
         }
     }
     close(pipefd[0]);
+    // EOF on the output pipe does not prove that waitpid reaped the child.
+    // Keep the same deadline, then reap every exit path to avoid zombies.
+    while (!child_done) {
+        const auto waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid) {
+            child_done = true;
+            break;
+        }
+        if (waited < 0 && errno != EINTR)
+            throw std::runtime_error("cannot inspect captured child process");
+        if (std::chrono::steady_clock::now() >= deadline) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            child_done = true;
+            result.exit_code = 124;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     if (result.exit_code != 124) {
         if (WIFEXITED(status)) result.exit_code = WEXITSTATUS(status);
         else if (WIFSIGNALED(status)) result.exit_code = 128 + WTERMSIG(status);

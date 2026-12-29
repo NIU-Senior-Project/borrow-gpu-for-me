@@ -42,11 +42,13 @@ void Store::save_locked() const {
 
 void Store::put_node(const NodeRecord& node) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto before = nodes_;
     auto it = std::find_if(nodes_.begin(), nodes_.end(),
                            [&](const NodeRecord& item) { return item.id == node.id; });
     if (it == nodes_.end()) nodes_.push_back(node);
     else *it = node;
-    save_locked();
+    try { save_locked(); }
+    catch (...) { nodes_ = before; throw; }
 }
 
 bool Store::mutate_node(const std::string& id,
@@ -81,11 +83,13 @@ std::vector<NodeRecord> Store::nodes() const {
 
 void Store::put_job(const JobRecord& job) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto before = jobs_;
     auto it = std::find_if(jobs_.begin(), jobs_.end(),
                            [&](const JobRecord& item) { return item.id == job.id; });
     if (it == jobs_.end()) jobs_.push_back(job);
     else *it = job;
-    save_locked();
+    try { save_locked(); }
+    catch (...) { jobs_ = before; throw; }
 }
 
 bool Store::mutate_job(const std::string& id,
@@ -136,7 +140,8 @@ bool Store::put_usage_if_absent(const UsageRecord& usage_record) {
     });
     if (it != usage_.end()) return false;
     usage_.push_back(usage_record);
-    save_locked();
+    try { save_locked(); }
+    catch (...) { usage_.pop_back(); throw; }
     return true;
 }
 
@@ -156,6 +161,8 @@ std::vector<UsageRecord> Store::usage_records() const {
 
 void Store::prune_terminal(std::int64_t older_than_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto before_jobs = jobs_;
+    const auto before_usage = usage_;
     const auto old_jobs = jobs_.size();
     jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(), [&](const JobRecord& job) {
         return is_terminal(job.status) && job.finished_at_ms > 0 &&
@@ -166,7 +173,12 @@ void Store::prune_terminal(std::int64_t older_than_ms) {
     usage_.erase(std::remove_if(usage_.begin(), usage_.end(), [&](const UsageRecord& item) {
         return item.finished_at_ms < cutoff;
     }), usage_.end());
-    save_locked();
+    try { save_locked(); }
+    catch (...) {
+        jobs_ = before_jobs;
+        usage_ = before_usage;
+        throw;
+    }
 }
 
 }  // namespace bgfm
