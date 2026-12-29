@@ -7,6 +7,13 @@ applications to private addresses and require HTTPS termination at a trusted rev
 proxy. `allow_insecure_remote_http=false` is the default; plaintext is accepted without
 extra configuration only for loopback development.
 
+Users do not hand-maintain a client JSON file. `bgfm login` reads the user token from stdin
+and writes `${XDG_CONFIG_HOME:-$HOME/.config}/bgfm/config.json`; `bgfm config set` changes
+the URL and `bgfm logout` removes the file. The client owns its 0700 directory and 0600
+file, and redacts tokens from `config show`. Service configuration remains under the
+service account's protected deployment path (the supplied systemd examples use `/etc/bgfm`),
+not in a user's dotfiles.
+
 Required production controls:
 
 - High-entropy, distinct user and cluster-join tokens; configuration mode 0600.

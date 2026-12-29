@@ -96,13 +96,23 @@ def main():
             wait_http(manager_url, process)
             return process
 
-        def cli(arguments, user="alice", expect=0):
-            environment = os.environ.copy()
-            environment["BGFM_MANAGER_URL"] = manager_url
-            environment["BGFM_TOKEN"] = tokens[user]
+        client_environment = os.environ.copy()
+        client_environment["XDG_CONFIG_HOME"] = str(root / "dotfiles")
+        client_environment["HOME"] = str(root / "home")
+        client_environment.pop("BGFM_MANAGER_URL", None)
+        client_environment.pop("BGFM_TOKEN", None)
+
+        def cli(arguments, user=None, expect=0, input_text=None):
+            environment = client_environment.copy()
+            # Explicit credentials remain supported as temporary overrides. Normal
+            # calls intentionally provide neither URL nor token and must use dotfiles.
+            if user is not None:
+                environment["BGFM_MANAGER_URL"] = manager_url
+                environment["BGFM_TOKEN"] = tokens[user]
             result = subprocess.run([str(binaries["bgfm"])] + [str(item) for item in arguments],
-                                    env=environment, text=True, capture_output=True, timeout=15)
-            if result.returncode != expect:
+                                    env=environment, text=True, input=input_text,
+                                    capture_output=True, timeout=15)
+            if expect is not None and result.returncode != expect:
                 raise AssertionError(f"CLI {arguments} rc={result.returncode}, expected={expect}\nstdout={result.stdout}\nstderr={result.stderr}")
             return result
 
@@ -122,6 +132,21 @@ def main():
 
         try:
             manager = start_manager()
+            login = cli(["login", "--manager", manager_url], input_text=tokens["alice"] + "\n")
+            config_path = root / "dotfiles" / "bgfm" / "config.json"
+            assert cli(["config", "path"]).stdout.strip() == str(config_path)
+            assert config_path.is_file()
+            assert oct(config_path.stat().st_mode & 0o777) == "0o600"
+            assert oct(config_path.parent.stat().st_mode & 0o777) == "0o700"
+            shown = json.loads(cli(["config", "show"]).stdout)
+            assert shown["manager_url"] == manager_url and shown["token_configured"] is True
+            assert tokens["alice"] not in login.stdout + login.stderr
+            assert tokens["alice"] not in json.dumps(shown)
+            cli(["config", "set", "--manager", manager_url + "/"])
+            updated = json.loads(cli(["config", "show"]).stdout)
+            assert updated["manager_url"] == manager_url and updated["token_configured"] is True
+            checks.append("client-managed XDG dotfiles login, private permissions and redacted config")
+
             node = subprocess.Popen([str(binaries["bgfm-node-agent"]), "--config", str(root / "node.json")],
                                     stdout=node_out, stderr=node_err)
             # Registration completes before node startup prints; manager listing is authoritative.
@@ -172,7 +197,16 @@ def main():
             assert wait_job(timed["job_id"], "TIMED_OUT")["error"]["code"] == "EXECUTION_TIMEOUT"
             cancel = json.loads(cli(["submit", "--file", sleep_script, "--image", "fake:latest",
                                      "--max-price", "100", "--timeout", "10"]).stdout)
-            cli(["cancel", cancel["job_id"]])
+            # Cancellation is idempotent. A transient node-confirmation failure is
+            # explicitly retryable, but bound retries and reject every other error.
+            for _ in range(20):
+                cancel_result = cli(["cancel", cancel["job_id"]], expect=None)
+                if cancel_result.returncode == 0:
+                    break
+                assert "CANCEL_NOT_CONFIRMED" in cancel_result.stderr, cancel_result.stderr
+                time.sleep(0.1)
+            else:
+                raise AssertionError("node did not confirm cancellation after bounded retries")
             wait_job(cancel["job_id"], "CANCELED")
             checks.append("non-zero exit, absolute deadline and idempotent cancellation through CLI")
 
@@ -200,6 +234,14 @@ def main():
             assert persisted["artifacts"][0]["sha256"] == artifacts[0]["sha256"]
             assert oct((root / "manager" / "state.json").stat().st_mode & 0o777) == "0o600"
             checks.append("clean process shutdown, restart, durable history and private state permissions")
+
+            cli(["logout"])
+            assert not config_path.exists()
+            logged_out = json.loads(cli(["config", "show"]).stdout)
+            assert logged_out["token_configured"] is False
+            persisted = json.loads(cli(["status", job_id], user="alice").stdout)
+            assert persisted["status"] == "SUCCEEDED"
+            checks.append("client logout removes saved credentials while explicit overrides still work")
 
             summary = {"status": "PASS", "backend": "fake-control-plane-only", "checks": checks,
                        "job_id": job_id, "artifact_sha256": artifacts[0]["sha256"]}

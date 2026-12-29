@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "bgfm/client_config.hpp"
 #include "bgfm/http.hpp"
 #include "bgfm/types.hpp"
 #include "bgfm/util.hpp"
@@ -23,6 +24,9 @@ using bgfm::json;
 const char* usage = R"(borrow-gpu-for-me v1
 
 Usage: bgfm COMMAND [ARGS] [OPTIONS]
+  login --manager URL            Read a user token from stdin and save client config
+  logout                         Remove the saved client config and token
+  config show | config path | config set --manager URL
   nodes
   jobs
   submit --file SCRIPT --image IMAGE [--node ID] [--gpus N]
@@ -37,8 +41,9 @@ Usage: bgfm COMMAND [ARGS] [OPTIONS]
   drain NODE | undrain NODE
   metrics | health | version
 
-Connection options: --manager URL, --token-file PATH
-Environment: BGFM_MANAGER_URL (default http://127.0.0.1:8080), BGFM_TOKEN.
+Client config: ${XDG_CONFIG_HOME:-~/.config}/bgfm/config.json (managed by bgfm).
+Connection overrides: --manager URL, --token-file PATH.
+Environment overrides: BGFM_MANAGER_URL, BGFM_TOKEN.
 Prices are integer micro-units/hour; --max-price defaults to zero (free nodes only).
 )";
 
@@ -102,7 +107,7 @@ void require_positionals(const Arguments& arguments, std::size_t count) {
         throw std::invalid_argument("wrong number of positional arguments for " + arguments.command);
 }
 
-std::string read_token(const Arguments& arguments) {
+std::string read_token(const Arguments& arguments, const std::string& saved_token) {
     const auto file = option(arguments, "--token-file");
     if (!file.empty()) {
         auto token = bgfm::read_text_file(file, 4096);
@@ -110,7 +115,26 @@ std::string read_token(const Arguments& arguments) {
         return token;
     }
     if (const char* token = std::getenv("BGFM_TOKEN")) return token;
-    return "";
+    return saved_token;
+}
+
+std::string read_token_from_stdin() {
+    std::string token;
+    char next = 0;
+    while (std::cin.get(next)) {
+        if (token.size() >= 4098) throw std::invalid_argument("stdin token exceeds 4096 bytes");
+        token.push_back(next);
+    }
+    if (!token.empty() && token.back() == '\n') token.pop_back();
+    if (!token.empty() && token.back() == '\r') token.pop_back();
+    bgfm::validate_client_token(token);
+    return token;
+}
+
+json config_summary(const bgfm::ClientConfig& config) {
+    return json{{"manager_url", config.manager_url},
+                {"token_configured", !config.token.empty()},
+                {"config_path", bgfm::client_config_path().string()}};
 }
 
 void print_json(const json& value) {
@@ -181,13 +205,56 @@ int main(int argc, char** argv) {
             print_json(json{{"version", "1.0.0"}, {"api", "v1"}});
             return 0;
         }
+        if (arguments.command == "login") {
+            require_positionals(arguments, 0);
+            if (arguments.options.count("--token-file"))
+                throw std::invalid_argument("login reads the token from stdin; --token-file is not used");
+            bgfm::ClientConfig config;
+            const auto manager = option(arguments, "--manager");
+            if (manager.empty()) config = bgfm::load_client_config();
+            else config.manager_url = manager;
+            config.token = read_token_from_stdin();
+            bgfm::save_client_config(config);
+            print_json(json{{"status", "logged_in"}, {"config", config_summary(config)}});
+            return 0;
+        }
+        if (arguments.command == "logout") {
+            require_positionals(arguments, 0);
+            const auto path = bgfm::client_config_path();
+            std::error_code error;
+            bgfm::fs::remove(path, error);
+            if (error) throw std::runtime_error("cannot remove client config: " + error.message());
+            print_json(json{{"status", "logged_out"}, {"config_path", path.string()}});
+            return 0;
+        }
+        if (arguments.command == "config") {
+            require_positionals(arguments, 1);
+            const auto& operation = arguments.positional[0];
+            if (operation == "path") {
+                std::cout << bgfm::client_config_path().string() << '\n';
+                return 0;
+            }
+            if (operation == "set") {
+                auto config = bgfm::load_client_config();
+                const auto manager = option(arguments, "--manager");
+                if (manager.empty()) throw std::invalid_argument("config set requires --manager URL");
+                config.manager_url = bgfm::normalize_manager_url(manager);
+                bgfm::save_client_config(config);
+                print_json(config_summary(config));
+                return 0;
+            }
+            if (operation != "show") throw std::invalid_argument("config supports show, path and set");
+            print_json(config_summary(bgfm::load_client_config()));
+            return 0;
+        }
+        const auto saved = bgfm::load_client_config();
         std::string manager = option(arguments, "--manager");
         if (manager.empty()) {
             if (const char* value = std::getenv("BGFM_MANAGER_URL")) manager = value;
-            else manager = "http://127.0.0.1:8080";
+            else manager = saved.manager_url;
         }
-        while (!manager.empty() && manager.back() == '/') manager.pop_back();
-        ApiClient client(manager, read_token(arguments));
+        manager = bgfm::normalize_manager_url(manager);
+        ApiClient client(manager, read_token(arguments, saved.token));
         const auto& command = arguments.command;
         if (command == "health") {
             require_positionals(arguments, 0);

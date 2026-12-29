@@ -16,8 +16,8 @@ artifact 下載與 usage ledger。
   持久化、狀態輪詢、故障恢復、定價快照與 usage ledger。
 - **`bgfm-node-agent`**：節點註冊、每節點專用憑證、GPU allocator、Job Supervisor、
   Podman/Fake backend、私有 logs 與 artifacts。
-- **`bgfm`**：`nodes/jobs/submit/run/status/wait/logs/cancel/artifacts/download/
-  usage/price/drain/metrics` 命令；提交後可用 job ID 重新接入。
+- **`bgfm`**：`login/logout/config` 與 `nodes/jobs/submit/run/status/wait/logs/cancel/
+  artifacts/download/usage/price/drain/metrics` 命令；提交後可用 job ID 重新接入。
 
 舊版手刻 HTTP／JSON、互動式 server、`/tmp/*.done` 狀態及未使用的 proto 已移除。
 採用 cpp-httplib、nlohmann/json 與 OpenSSL；HTTP body framing、JSON escaping 及
@@ -57,12 +57,15 @@ Fake backend **沒有**執行容器，也不代表實體 GPU 驗證通過。
 ./build/bgfm-node-agent --config /secure/path/node.fake.json
 ```
 
-3. 用使用者 Token 查詢與提交：
+3. 用管理者核發的使用者 Token 登入一次，之後直接查詢與提交：
 
 ```bash
-export BGFM_MANAGER_URL=http://127.0.0.1:8080
-export BGFM_TOKEN='your-user-token'
+read -rsp 'User token: ' BGFM_LOGIN_TOKEN; echo
+printf '%s\n' "$BGFM_LOGIN_TOKEN" | \
+  ./build/bgfm login --manager http://127.0.0.1:8080
+unset BGFM_LOGIN_TOKEN
 
+./build/bgfm config show
 ./build/bgfm nodes
 ./build/bgfm submit --file batch/hip.sh --image fake:latest \
   --timeout 60 --max-price 0
@@ -76,6 +79,25 @@ export BGFM_TOKEN='your-user-token'
 
 `submit` 不等待完成；可用 `wait JOB_ID` 或之後重接。`run` 則提供提交、logs、等待
 的完整流程。可用 `--idempotency-key` 安全重試提交；同 key 不同內容會回 409。
+
+### Client 設定與 dotfiles
+
+Client 設定統一由 `bgfm` 寫入 `${XDG_CONFIG_HOME:-$HOME/.config}/bgfm/config.json`，
+**不需要也不應手動編輯 JSON**。目錄權限為 `0700`、檔案為 `0600`；`login` 從 stdin
+接收 token，不把秘密放進命令列參數，`config show` 只顯示 `token_configured`，不輸出 token。
+
+```bash
+./build/bgfm config path                       # 顯示實際設定路徑
+./build/bgfm config set --manager https://gpu.example.com
+./build/bgfm logout                            # 移除整份 client config 與 token
+```
+
+Dotfiles 若要使用 symbolic link，請連結整個 `bgfm` 目錄，不要連結會被 atomic write
+置換的個別檔案；含 token 的 `config.json` 不應提交到公開版本庫。CI 或一次性工作仍可
+用 `BGFM_MANAGER_URL`、`BGFM_TOKEN`、`--manager`、`--token-file` 暫時覆寫，但日常使用不必設定。
+
+Manager／Node 的保護設定則屬於服務部署，仍由 systemd 從 `/etc/bgfm/` 讀取，不會混入
+個人 client dotfiles。
 
 ## 執行實體 GPU
 

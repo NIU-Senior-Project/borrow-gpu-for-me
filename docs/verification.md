@@ -100,3 +100,19 @@ container absence rather than equating CLI termination with workload termination
 **Still unverified:** physical GPU device mapping, isolation between allocated GPUs, and
 any CUDA/ROCm execution. The installed host GPU was explicitly treated as incompatible
 with ROCm, so no claim of GPU runtime acceptance is made.
+
+## Client-managed dotfiles configuration — 2026-12-29
+
+The client now owns `${XDG_CONFIG_HOME:-$HOME/.config}/bgfm/config.json`. Two unit tests
+cover XDG/HOME path selection, URL/token validation, atomic round trips, removal of saved
+credentials and 0700/0600 permissions. The real-binary acceptance logs in with a token on
+stdin, runs ordinary authenticated commands without connection environment variables,
+checks redacted `config show`, preserves credentials across `config set`, and verifies
+`logout` removes the file. Explicit environment credentials still work as temporary
+overrides. The cancellation scenario also uses bounded retries only for the API's explicit
+`CANCEL_NOT_CONFIRMED` retryable result.
+
+The final cleaned Release build and separately rebuilt AddressSanitizer build each passed
+**24/24 C++ tests with the real no-GPU Podman test enabled and 2/2 CTest entries**. This
+changes only client configuration and test coverage; the hardware boundary above remains
+unchanged.

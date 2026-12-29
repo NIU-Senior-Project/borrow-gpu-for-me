@@ -22,6 +22,7 @@ FetchContent_MakeAvailable(httplib json)
 add_library(bgfm_core
     src/types.cpp
     src/util.cpp
+    src/client_config.cpp
     src/store.cpp
     src/http.cpp
     src/manager.cpp
@@ -51,6 +52,7 @@ if(BUILD_TESTING)
     FetchContent_MakeAvailable(googletest)
     add_executable(bgfm-tests
         test/types_test.cpp
+        test/client_config_test.cpp
         test/store_test.cpp
         test/runner_test.cpp
         test/integration_test.cpp

@@ -129,7 +129,12 @@ most one ledger entry.
 `/api/openapi.yaml` is the versioned external contract. Shared C++ domain serializers
 are used by manager, node and clients so internal and external field meanings do not
 drift. Errors use a common object and HTTP status; list and log responses have explicit
-bounds. Secrets are read from protected JSON configuration, not positional arguments.
+bounds. Service secrets are read from protected JSON configuration, not positional
+arguments. Client URL and credentials live in
+`${XDG_CONFIG_HOME:-$HOME/.config}/bgfm/config.json`, written atomically with mode 0600 by
+`bgfm login`/`config set`. The CLI never prints the saved token; `logout` removes that
+client configuration. Environment and
+explicit command options are temporary overrides, not a second persistent store.
 
 Health endpoints expose only liveness/readiness. Metrics require an administrator.
 Audit entries contain timestamp, actor, action and resource ID, but never script,
