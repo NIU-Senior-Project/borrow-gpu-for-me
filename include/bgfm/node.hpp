@@ -40,6 +40,7 @@ struct NodeConfig {
     std::int64_t retention_seconds = 86400;
     std::int64_t initial_price_micros_per_hour = 0;
     std::string currency = "USD";
+    DevShellNodeConfig dev_shell;
     bool allow_insecure_remote_http = false;
 };
 
@@ -66,6 +67,9 @@ public:
     std::vector<JobRecord> jobs() const;
     const std::vector<GpuDevice>& devices() const { return devices_; }
     JobRecord cancel(const std::string& id);
+    JobRecord update_dev_lease(const std::string& id, int seconds);
+    DevShellGrant create_dev_shell_grant(const std::string& id,
+                                         const std::string& public_key);
     LogChunk logs(const std::string& id, std::uint64_t cursor,
                   std::uint64_t maximum) const;
     std::optional<std::filesystem::path> artifact(const std::string& id,

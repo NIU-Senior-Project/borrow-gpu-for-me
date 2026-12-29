@@ -37,13 +37,15 @@ struct RunResult {
 class IRunner {
 public:
     using LogSink = std::function<void(const std::string&)>;
+    using DeadlineProvider = std::function<std::int64_t()>;
     virtual ~IRunner() = default;
     virtual bool preflight(std::string& error) = 0;
     virtual RunResult run(const JobRecord& job,
                           const std::filesystem::path& job_directory,
                           const std::vector<GpuDevice>& devices,
                           std::atomic<bool>& cancel_requested,
-                          const LogSink& log_sink) = 0;
+                          const LogSink& log_sink,
+                          const DeadlineProvider& deadline_provider = {}) = 0;
     virtual void stop(const JobRecord& job) = 0;
 };
 

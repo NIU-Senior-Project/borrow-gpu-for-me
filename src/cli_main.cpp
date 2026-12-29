@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -6,10 +7,16 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "bgfm/client_config.hpp"
 #include "bgfm/http.hpp"
@@ -33,6 +40,10 @@ Usage: bgfm COMMAND [ARGS] [OPTIONS]
          [--memory-mb N] [--vendor NVIDIA|AMD] [--gpu-model MODEL]
          [--timeout SECONDS] [--queue-timeout SECONDS] [--max-price MICROS]
   run [submit options]          Stream logs, then exit with job success/failure
+  dev-shell [--image IMAGE --gpus N --node ID --timeout SECONDS ...]
+  dev-shell JOB                Create a leased shell, or reconnect to a RUNNING job
+  lease JOB --seconds N        Set the remaining authorization for your dev shell
+  billing JOB                  Show verifiable live estimate or terminal ledger
   status JOB | wait JOB | cancel JOB | usage JOB
   logs JOB [--cursor N] [--max-bytes N] [--follow] [--json]
   artifacts JOB
@@ -62,7 +73,7 @@ Arguments parse_arguments(int argc, char** argv) {
         "--manager", "--token-file", "--file", "--image", "--node", "--gpus",
         "--memory-mb", "--vendor", "--gpu-model", "--timeout", "--queue-timeout",
         "--max-price", "--cursor", "--max-bytes", "--output", "--price", "--currency",
-        "--idempotency-key"};
+        "--idempotency-key", "--seconds"};
     const std::set<std::string> boolean_options{"--follow", "--json"};
     for (int i = 2; i < argc; ++i) {
         const std::string argument = argv[i];
@@ -148,16 +159,18 @@ bgfm::HttpResult checked(bgfm::HttpResult result) {
     return result;
 }
 
-JobSpec job_spec(const Arguments& arguments) {
+JobSpec job_spec(const Arguments& arguments, bool dev_shell = false) {
     JobSpec spec;
     spec.image = option(arguments, "--image");
-    spec.script = bgfm::read_text_file(option(arguments, "--file"), 262144);
+    spec.script = dev_shell ? "while :; do sleep 3600; done\n" :
+        bgfm::read_text_file(option(arguments, "--file"), 262144);
     spec.target_node = option(arguments, "--node");
     spec.gpu_count = static_cast<int>(integer_option(arguments, "--gpus", 1, 1, 8));
     spec.min_gpu_memory_mb = static_cast<int>(integer_option(arguments, "--memory-mb", 0, 0, 1048576));
     spec.gpu_vendor = option(arguments, "--vendor");
     spec.gpu_model = option(arguments, "--gpu-model");
-    spec.max_runtime_seconds = static_cast<int>(integer_option(arguments, "--timeout", 300, 1, 86400));
+    spec.max_runtime_seconds = static_cast<int>(integer_option(arguments, "--timeout",
+        dev_shell ? 3600 : 300, 1, 86400));
     spec.queue_timeout_seconds = static_cast<int>(integer_option(arguments, "--queue-timeout", 300, 1, 86400));
     spec.max_price_micros_per_hour = integer_option(arguments, "--max-price", 0, 0,
                                                      bgfm::MAX_PRICE_MICROS_PER_HOUR);
@@ -191,6 +204,105 @@ int follow_logs(ApiClient& client, const std::string& id, std::uint64_t cursor,
         if (data.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     return 0;
+}
+
+struct TemporaryDirectory {
+    bgfm::fs::path path;
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        bgfm::fs::remove_all(path, ignored);
+    }
+};
+
+std::string canonical_public_key(const std::string& value) {
+    std::istringstream input(value);
+    std::string type, encoded;
+    if (!(input >> type >> encoded) || type != "ssh-ed25519" || encoded.size() != 68)
+        throw std::runtime_error("expected a supported Ed25519 public key");
+    return type + " " + encoded;
+}
+
+int exec_ssh(const std::vector<std::string>& arguments) {
+    const pid_t pid = fork();
+    if (pid < 0) throw std::runtime_error("cannot start local ssh client");
+    if (pid == 0) {
+        std::vector<char*> argv;
+        for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) throw std::runtime_error("cannot wait for local ssh client");
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+int dev_shell(ApiClient& client, const Arguments& arguments) {
+    if (arguments.positional.size() > 1)
+        throw std::invalid_argument("dev-shell accepts zero arguments to create or one job ID to attach");
+    if (!option(arguments, "--file").empty())
+        throw std::invalid_argument("dev-shell manages its own keepalive; do not use --file");
+    bgfm::JobRecord job;
+    if (arguments.positional.empty()) {
+        if (option(arguments, "--image").empty())
+            throw std::invalid_argument("dev-shell creation requires --image");
+        const auto spec = job_spec(arguments, true);
+        const auto key = option(arguments, "--idempotency-key", bgfm::random_hex(16));
+        job = bgfm::job_from_json(checked(client.post("/v1/dev-shells", json(spec), key)).json());
+        const auto wait_until = std::chrono::steady_clock::now() +
+            std::chrono::seconds(spec.queue_timeout_seconds + 15);
+        while (job.status != bgfm::JobStatus::RUNNING) {
+            if (bgfm::is_terminal(job.status))
+                throw std::runtime_error("dev shell did not start: " + bgfm::to_json(job).dump());
+            if (std::chrono::steady_clock::now() >= wait_until)
+                throw std::runtime_error("local startup wait exceeded; remote job remains: " + job.id);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            job = get_job(client, job.id);
+        }
+    } else {
+        job = get_job(client, arguments.positional[0]);
+        if (!job.dev_shell)
+            throw std::invalid_argument("reconnect is restricted to a dedicated dev-shell job");
+        if (job.status != bgfm::JobStatus::RUNNING)
+            throw std::invalid_argument("reconnect requires a RUNNING job; create a new dev-shell instead");
+    }
+
+    TemporaryDirectory temporary{bgfm::fs::temp_directory_path() /
+        ("bgfm-ssh-" + bgfm::random_hex(16))};
+    bgfm::secure_create_directories(temporary.path);
+    chmod(temporary.path.c_str(), 0700);
+    const auto private_key = temporary.path / "id_ed25519";
+    const auto generated = bgfm::run_capture({"ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+        "-C", "bgfm-dev-shell", "-f", private_key.string()}, std::chrono::seconds(10));
+    if (generated.exit_code != 0) throw std::runtime_error("local ssh-keygen failed");
+    struct stat key_metadata {};
+    if (lstat(private_key.c_str(), &key_metadata) != 0 || !S_ISREG(key_metadata.st_mode) ||
+        (key_metadata.st_mode & 0777) != 0600 || key_metadata.st_uid != getuid())
+        throw std::runtime_error("local ssh-keygen did not create a private 0600 regular key");
+    const auto public_key = canonical_public_key(bgfm::read_text_file(private_key.string() + ".pub", 4096));
+    const auto connection = checked(client.post("/v1/jobs/" + bgfm::percent_encode(job.id) +
+        "/dev-shell/grants", json{{"public_key", public_key}})).json();
+    const auto endpoint = connection.at("endpoint");
+    const auto grant = connection.at("grant_id").get<std::string>();
+    const auto host = endpoint.at("ssh_host").get<std::string>();
+    const auto user = endpoint.at("ssh_user").get<std::string>();
+    const int port = endpoint.at("ssh_port").get<int>();
+    const auto host_key = canonical_public_key(endpoint.at("ssh_host_public_key").get<std::string>());
+    const auto known_hosts = temporary.path / "known_hosts";
+    bgfm::write_private_file(known_hosts, bgfm::ssh_known_hosts_name(host, port) + " " + host_key + "\n", 0600);
+    std::cerr << "job=" << job.id << "; leaving SSH keeps the container alive until its lease/cancel deadline\n";
+    return exec_ssh({"ssh", "-tt",
+        "-i", private_key.string(),
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + known_hosts.string(),
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no", "-o", "PubkeyAuthentication=yes",
+        "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+        "-p", std::to_string(port), "-l", user, host, "bgfm-dev-shell " + grant});
 }
 }  // namespace
 
@@ -265,6 +377,19 @@ int main(int argc, char** argv) {
         } else if (command == "jobs") {
             require_positionals(arguments, 0);
             print_json(checked(client.get("/v1/jobs")).json());
+        } else if (command == "dev-shell") {
+            return dev_shell(client, arguments);
+        } else if (command == "lease") {
+            require_positionals(arguments, 1);
+            if (option(arguments, "--seconds").empty())
+                throw std::invalid_argument("lease requires --seconds");
+            const auto seconds = integer_option(arguments, "--seconds", 0, 1, 86400);
+            print_json(checked(client.patch("/v1/jobs/" + bgfm::percent_encode(arguments.positional[0]) +
+                "/dev-shell/lease", json{{"seconds", seconds}})).json());
+        } else if (command == "billing") {
+            require_positionals(arguments, 1);
+            print_json(checked(client.get("/v1/jobs/" + bgfm::percent_encode(arguments.positional[0]) +
+                "/billing")).json());
         } else if (command == "submit") {
             require_positionals(arguments, 0);
             if (option(arguments, "--file").empty() || option(arguments, "--image").empty())

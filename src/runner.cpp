@@ -50,18 +50,20 @@ public:
     RunResult run(const JobRecord& job, const fs::path& job_directory,
                   const std::vector<GpuDevice>& devices,
                   std::atomic<bool>& cancel_requested,
-                  const LogSink& log_sink) override {
+                  const LogSink& log_sink,
+                  const DeadlineProvider& deadline_provider = {}) override {
         const auto started = now_ms();
         log_sink("FAKE backend: job accepted by isolated test runner\n");
         std::string allocated;
         for (const auto& device : devices) allocated += (allocated.empty() ? "" : ",") + device.id;
         log_sink("allocated_devices=" + allocated + "\n");
-        const int duration = job.spec.script.find("SLEEP") != std::string::npos
-                                 ? 5000 : policy_.fake_delay_ms;
+        const int duration = job.dev_shell ? 86400000 :
+            (job.spec.script.find("SLEEP") != std::string::npos ? 5000 : policy_.fake_delay_ms);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(duration);
         while (std::chrono::steady_clock::now() < deadline) {
-            if (job.deadline_at_ms > 0 && now_ms() >= job.deadline_at_ms) {
+            const auto deadline_ms = deadline_provider ? deadline_provider() : job.deadline_at_ms;
+            if (deadline_ms > 0 && now_ms() >= deadline_ms) {
                 log_sink("FAKE backend: execution deadline exceeded\n");
                 return RunResult{124, false, true, "maximum execution time exceeded", now_ms() - started};
             }
@@ -133,7 +135,8 @@ public:
     RunResult run(const JobRecord& job, const fs::path& job_directory,
                   const std::vector<GpuDevice>& devices,
                   std::atomic<bool>& cancel_requested,
-                  const LogSink& log_sink) override {
+                  const LogSink& log_sink,
+                  const DeadlineProvider& deadline_provider = {}) override {
         const auto started = now_ms();
         const auto sandbox = fs::absolute(job_directory / "sandbox");
         const std::string name = container_name(job);
@@ -211,8 +214,6 @@ public:
         bool stop_requested = false;
         try {
             log_sink("podman runner started; container=" + name + "\n");
-            const auto absolute_deadline = std::chrono::system_clock::from_time_t(0) +
-                std::chrono::milliseconds(job.deadline_at_ms);
             while (true) {
                 pollfd descriptor{output_pipe[0], POLLIN, 0};
                 const int ready = poll(&descriptor, 1, 25);
@@ -235,8 +236,11 @@ public:
                 }
                 if (waited < 0 && errno != EINTR)
                     throw std::runtime_error("cannot monitor Podman child process");
+                const auto deadline_ms = deadline_provider ? deadline_provider() : job.deadline_at_ms;
+                const auto deadline = std::chrono::system_clock::from_time_t(0) +
+                    std::chrono::milliseconds(deadline_ms);
                 if (!stop_requested &&
-                    (cancel_requested.load() || std::chrono::system_clock::now() >= absolute_deadline)) {
+                    (cancel_requested.load() || (deadline_ms > 0 && std::chrono::system_clock::now() >= deadline))) {
                     timed_out = !cancel_requested.load();
                     canceled = cancel_requested.load();
                     stop_requested = true;

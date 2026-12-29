@@ -114,6 +114,45 @@ void from_json(const json& j, Artifact& value) {
     j.at("sha256").get_to(value.sha256);
 }
 
+void to_json(json& j, const LeaseChange& value) {
+    j = json{{"action", value.action}, {"changed_at_ms", value.changed_at_ms},
+             {"previous_deadline_at_ms", value.previous_deadline_at_ms},
+             {"new_deadline_at_ms", value.new_deadline_at_ms}};
+}
+
+void from_json(const json& j, LeaseChange& value) {
+    j.at("action").get_to(value.action);
+    j.at("changed_at_ms").get_to(value.changed_at_ms);
+    j.at("previous_deadline_at_ms").get_to(value.previous_deadline_at_ms);
+    j.at("new_deadline_at_ms").get_to(value.new_deadline_at_ms);
+}
+
+void to_json(json& j, const DevShellEndpoint& value) {
+    j = json{{"ssh_host", value.ssh_host}, {"ssh_port", value.ssh_port},
+             {"ssh_user", value.ssh_user}, {"ssh_host_public_key", value.ssh_host_public_key},
+             {"max_session_seconds", value.max_session_seconds}};
+}
+
+void from_json(const json& j, DevShellEndpoint& value) {
+    j.at("ssh_host").get_to(value.ssh_host);
+    j.at("ssh_port").get_to(value.ssh_port);
+    j.at("ssh_user").get_to(value.ssh_user);
+    j.at("ssh_host_public_key").get_to(value.ssh_host_public_key);
+    j.at("max_session_seconds").get_to(value.max_session_seconds);
+}
+
+void to_json(json& j, const DevShellGrant& value) {
+    j = json{{"grant_id", value.id}, {"job_id", value.job_id},
+             {"public_key", value.public_key}, {"expires_at_ms", value.expires_at_ms}};
+}
+
+void from_json(const json& j, DevShellGrant& value) {
+    j.at("grant_id").get_to(value.id);
+    j.at("job_id").get_to(value.job_id);
+    j.at("public_key").get_to(value.public_key);
+    j.at("expires_at_ms").get_to(value.expires_at_ms);
+}
+
 json to_json(const JobRecord& value) {
     json j{{"job_id", value.id},
            {"owner_id", value.owner_id},
@@ -131,7 +170,13 @@ json to_json(const JobRecord& value) {
            {"accepted_price_micros_per_hour", value.accepted_price_micros_per_hour},
            {"currency", value.currency},
            {"runtime_ms", value.runtime_ms},
-           {"artifacts", value.artifacts}};
+           {"artifacts", value.artifacts},
+           {"dev_shell", value.dev_shell},
+           {"node_revision", value.node_revision},
+           {"grants_closed", value.grants_closed},
+           {"cancel_requested", value.cancel_requested},
+           {"lease_limit_at_ms", value.lease_limit_at_ms},
+           {"lease_changes", value.lease_changes}};
     if (value.error) j["error"] = *value.error;
     else j["error"] = nullptr;
     return j;
@@ -163,6 +208,12 @@ JobRecord job_from_json(const json& value) {
     assign_if_present(value, "currency", job.currency);
     assign_if_present(value, "runtime_ms", job.runtime_ms);
     assign_if_present(value, "artifacts", job.artifacts);
+    assign_if_present(value, "dev_shell", job.dev_shell);
+    assign_if_present(value, "node_revision", job.node_revision);
+    assign_if_present(value, "grants_closed", job.grants_closed);
+    assign_if_present(value, "cancel_requested", job.cancel_requested);
+    assign_if_present(value, "lease_limit_at_ms", job.lease_limit_at_ms);
+    assign_if_present(value, "lease_changes", job.lease_changes);
     return job;
 }
 
@@ -180,6 +231,8 @@ json to_json(const NodeRecord& value, bool include_secret) {
            {"draining", value.draining},
            {"price_micros_per_hour", value.price_micros_per_hour},
            {"currency", value.currency}};
+    if (value.dev_shell) j["dev_shell"] = *value.dev_shell;
+    else j["dev_shell"] = nullptr;
     if (include_secret) j["node_token"] = value.token;
     return j;
 }
@@ -197,6 +250,8 @@ NodeRecord node_from_json(const json& value) {
     assign_if_present(value, "draining", node.draining);
     assign_if_present(value, "price_micros_per_hour", node.price_micros_per_hour);
     assign_if_present(value, "currency", node.currency);
+    if (value.contains("dev_shell") && value.at("dev_shell").is_object())
+        node.dev_shell = value.at("dev_shell").get<DevShellEndpoint>();
     return node;
 }
 

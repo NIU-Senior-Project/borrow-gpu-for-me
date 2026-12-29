@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "bgfm/node.hpp"
+#include "bgfm/dev_shell.hpp"
 
 namespace {
 volatile std::sig_atomic_t stop_requested = 0;
@@ -14,6 +15,11 @@ void stop_handler(int) { stop_requested = 1; }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 6 && std::string(argv[1]) == "--dev-shell" &&
+            std::string(argv[2]) == "--config" && std::string(argv[4]) == "--grant") {
+            const auto config = bgfm::node_config_from_json(bgfm::read_json_file(argv[3]));
+            bgfm::enter_dev_shell(config, argv[5]);
+        }
         std::string path;
         if (argc == 3 && std::string(argv[1]) == "--config") path = argv[2];
         else if (const char* env = std::getenv("BGFM_NODE_CONFIG")) path = env;

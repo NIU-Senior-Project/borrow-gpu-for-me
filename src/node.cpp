@@ -1,5 +1,7 @@
 #include "bgfm/node.hpp"
 
+#include "bgfm/dev_shell.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -59,6 +61,20 @@ NodeConfig node_config_from_json(const json& value) {
         config_value(runner, "pids_limit", config.runner.pids_limit);
         config_value(runner, "tmpfs_limit", config.runner.tmpfs_limit);
     }
+    if (value.contains("dev_shell")) {
+        const auto& shell = value.at("dev_shell");
+        config_value(shell, "enabled", config.dev_shell.enabled);
+        config_value(shell, "ssh_host", config.dev_shell.ssh_host);
+        config_value(shell, "ssh_port", config.dev_shell.ssh_port);
+        config_value(shell, "ssh_user", config.dev_shell.ssh_user);
+        config_value(shell, "ssh_host_public_key", config.dev_shell.ssh_host_public_key);
+        config_value(shell, "authorized_keys_file", config.dev_shell.authorized_keys_file);
+        config_value(shell, "agent_binary", config.dev_shell.agent_binary);
+        config_value(shell, "config_path", config.dev_shell.config_path);
+        config_value(shell, "shell_path", config.dev_shell.shell_path);
+        config_value(shell, "max_session_seconds", config.dev_shell.max_session_seconds);
+        config_value(shell, "grant_seconds", config.dev_shell.grant_seconds);
+    }
     return config;
 }
 
@@ -73,6 +89,7 @@ NodeSupervisor::NodeSupervisor(std::filesystem::path state_directory,
     : state_directory_(std::move(state_directory)),
       jobs_directory_(state_directory_ / "jobs"), devices_(std::move(devices)),
       runner_(std::move(runner)), limits_(std::move(limits)) {
+    validate_dev_shell_config(limits_);
     if (devices_.empty()) throw std::invalid_argument("node has no discovered or configured GPU devices");
     std::set<std::string> ids;
     for (const auto& device : devices_) {
@@ -123,26 +140,53 @@ void NodeSupervisor::recover() {
         auto job = job_from_json(read_json_file(metadata));
         if (job.id != it->path().filename().string())
             throw std::runtime_error("job metadata ID does not match its directory");
-        runner_->stop(job);
-        std::string recovery_warning;
-        if (!is_terminal(job.status)) {
-            const auto finished = now_ms();
-            job.status = JobStatus::FAILED;
-            job.error = ApiError{"NODE_RESTARTED", "agent restarted while job was unfinished", true};
-            job.finished_at_ms = finished;
-            job.updated_at_ms = finished;
-            if (job.started_at_ms > 0) job.runtime_ms = finished - job.started_at_ms;
-            job.artifacts = collect_artifacts(it->path() / "sandbox" / "artifacts",
-                limits_.max_artifact_files, limits_.max_artifact_file_bytes,
-                limits_.max_artifact_total_bytes, recovery_warning);
-            atomic_write_file(metadata, to_json(job).dump());
-        }
+        const auto recover_job = [&] {
+            const bool unfinished = !is_terminal(job.status);
+            // A NODE_RESTARTED record may already be terminal because the
+            // authorization barrier was persisted before an interrupted
+            // cleanup. Retry its artifact recovery on every later restart.
+            const bool recover_artifacts = unfinished ||
+                (job.status == JobStatus::FAILED && job.error &&
+                 job.error->code == "NODE_RESTARTED");
+            bool changed = false;
+            if (unfinished) {
+                const auto finished = now_ms();
+                job.status = JobStatus::FAILED;
+                job.error = ApiError{"NODE_RESTARTED", "agent restarted while job was unfinished", true};
+                job.finished_at_ms = finished;
+                job.updated_at_ms = finished;
+                job.grants_closed = job.dev_shell || job.grants_closed;
+                ++job.node_revision;
+                changed = true;
+                if (job.started_at_ms > 0) job.runtime_ms = finished - job.started_at_ms;
+            } else if (job.dev_shell && !job.grants_closed) {
+                job.grants_closed = true;
+                ++job.node_revision;
+                changed = true;
+            }
+            // Deny forced entry before any fallible container cleanup. If
+            // runner stop throws, an independently invoked forced command still
+            // observes durable terminal metadata and no authorized key.
+            if (changed) atomic_write_file(metadata, to_json(job).dump());
+            if (job.dev_shell) revoke_dev_shell_grants(limits_, job.id);
+            runner_->stop(job);
+            if (recover_artifacts) {
+                std::string recovery_warning;
+                job.artifacts = collect_artifacts(it->path() / "sandbox" / "artifacts",
+                    limits_.max_artifact_files, limits_.max_artifact_file_bytes,
+                    limits_.max_artifact_total_bytes, recovery_warning);
+                atomic_write_file(metadata, to_json(job).dump());
+            }
+        };
+        if (job.dev_shell) with_dev_shell_authorization(limits_, job.id, recover_job);
+        else recover_job();
         auto entry = std::make_shared<Entry>();
         entry->job = std::move(job);
         const auto log_path = it->path() / "output.log";
         entry->log_size = fs::exists(log_path) ? fs::file_size(log_path) : 0;
         entries_[entry->job.id] = std::move(entry);
     }
+    revoke_dev_shell_grants(limits_);
 }
 
 JobRecord NodeSupervisor::submit(JobRecord job) {
@@ -151,6 +195,9 @@ JobRecord NodeSupervisor::submit(JobRecord job) {
     try {
         validate_job_spec(job.spec);
         validate_image_policy(limits_.runner, job.spec.image);
+        if (job.dev_shell && (!limits_.dev_shell.enabled ||
+            job.spec.max_runtime_seconds > limits_.dev_shell.max_session_seconds))
+            throw std::invalid_argument("dev shell is disabled or exceeds max_session_seconds");
     } catch (const std::invalid_argument& error) {
         throw SupervisorError("IMAGE_OR_JOB_POLICY_VIOLATION", error.what());
     }
@@ -159,7 +206,8 @@ JobRecord NodeSupervisor::submit(JobRecord job) {
         const auto existing = entries_.find(job.id);
         if (existing != entries_.end()) {
             if (json(existing->second->job.spec) != json(job.spec) ||
-                existing->second->job.owner_id != job.owner_id)
+                existing->second->job.owner_id != job.owner_id ||
+                existing->second->job.dev_shell != job.dev_shell)
                 throw SupervisorError("JOB_ID_CONFLICT", "job ID was reused with a different owner or specification");
             return existing->second->job;
         }
@@ -203,6 +251,11 @@ JobRecord NodeSupervisor::submit(JobRecord job) {
     job.started_at_ms = 0;
     job.finished_at_ms = 0;
     job.runtime_ms = 0;
+    job.node_revision = 1;
+    job.grants_closed = false;
+    job.cancel_requested = false;
+    job.lease_limit_at_ms = 0;
+    job.lease_changes.clear();
     job.error.reset();
     job.artifacts.clear();
     job.gpu_ids.clear();
@@ -274,16 +327,27 @@ void NodeSupervisor::run_job(std::shared_ptr<Entry> entry, std::vector<GpuDevice
     {
         std::lock_guard<std::mutex> lock(entries_mutex_);
         entry->job.status = JobStatus::RUNNING;
+        ++entry->job.node_revision;
         entry->job.started_at_ms = now_ms();
         entry->job.updated_at_ms = entry->job.started_at_ms;
         entry->job.deadline_at_ms = entry->job.started_at_ms +
             static_cast<std::int64_t>(entry->job.spec.max_runtime_seconds) * 1000;
+        if (entry->job.dev_shell) {
+            entry->job.lease_limit_at_ms = entry->job.started_at_ms +
+                static_cast<std::int64_t>(limits_.dev_shell.max_session_seconds) * 1000;
+            entry->job.lease_changes.push_back({"container_started", entry->job.started_at_ms, 0,
+                                                entry->job.deadline_at_ms});
+        }
         persist(*entry);
     }
     const auto result = runner_->run(entry->job, job_directory(entry->job.id), allocated,
                                      entry->cancel_requested,
                                      [this, entry](const std::string& data) {
                                          append_log(*entry, data);
+                                     },
+                                     [this, entry]() {
+                                         std::lock_guard<std::mutex> lock(entries_mutex_);
+                                         return entry->job.deadline_at_ms;
                                      });
     std::string artifact_warning;
     auto artifacts = collect_artifacts(job_directory(entry->job.id) / "sandbox" / "artifacts",
@@ -309,15 +373,30 @@ void NodeSupervisor::run_job(std::shared_ptr<Entry> entry, std::vector<GpuDevice
 
 void NodeSupervisor::finish(Entry& entry, JobStatus status,
                             std::optional<ApiError> error) {
-    std::lock_guard<std::mutex> lock(entries_mutex_);
-    if (is_terminal(entry.job.status)) return;
-    entry.job.status = status;
-    entry.job.error = std::move(error);
-    entry.job.updated_at_ms = now_ms();
-    entry.job.finished_at_ms = entry.job.updated_at_ms;
-    if (entry.job.started_at_ms > 0 && entry.job.runtime_ms == 0)
-        entry.job.runtime_ms = entry.job.finished_at_ms - entry.job.started_at_ms;
-    persist(entry);
+    const auto finalize = [&] {
+        {
+            std::lock_guard<std::mutex> lock(entries_mutex_);
+            if (is_terminal(entry.job.status)) return;
+            entry.job.status = status;
+            entry.job.error = std::move(error);
+            entry.job.updated_at_ms = now_ms();
+            entry.job.finished_at_ms = entry.job.updated_at_ms;
+            entry.job.grants_closed = entry.job.dev_shell || entry.job.grants_closed;
+            ++entry.job.node_revision;
+            if (entry.job.started_at_ms > 0 && entry.job.runtime_ms == 0)
+                entry.job.runtime_ms = entry.job.finished_at_ms - entry.job.started_at_ms;
+            persist(entry);
+        }
+        if (entry.job.dev_shell) {
+            try { revoke_dev_shell_grants(limits_, entry.job.id); } catch (...) {
+                // Persisted terminal/grants_closed metadata still fails closed.
+            }
+        }
+    };
+    if (entry.job.dev_shell)
+        with_dev_shell_authorization(limits_, entry.job.id, finalize);
+    else
+        finalize();
 }
 
 void NodeSupervisor::append_log(Entry& entry, const std::string& data) {
@@ -372,17 +451,80 @@ std::vector<JobRecord> NodeSupervisor::jobs() const {
 }
 
 JobRecord NodeSupervisor::cancel(const std::string& id) {
+    auto found = get(id);
+    if (!found) throw SupervisorError("JOB_NOT_FOUND", "job does not exist on node");
     std::shared_ptr<Entry> entry;
-    {
+    const bool dev_shell = found->dev_shell;
+    const auto cancel_job = [&] {
+        {
+            std::lock_guard<std::mutex> lock(entries_mutex_);
+            const auto it = entries_.find(id);
+            if (it == entries_.end()) throw SupervisorError("JOB_NOT_FOUND", "job does not exist on node");
+            entry = it->second;
+            entry->cancel_requested.store(true);
+            if (!is_terminal(entry->job.status) || (dev_shell && !entry->job.grants_closed)) {
+                // This durable denial is committed before stop/revoke. Grant issue
+                // and forced entry cannot pass once this lock-protected write lands.
+                if (dev_shell) entry->job.grants_closed = true;
+                ++entry->job.node_revision;
+                persist(*entry);
+            }
+        }
+        if (!is_terminal(found->status)) runner_->stop(entry->job);
+        if (dev_shell) {
+            try { revoke_dev_shell_grants(limits_, id); } catch (...) {}
+        }
+    };
+    if (dev_shell) with_dev_shell_authorization(limits_, id, cancel_job);
+    else cancel_job();
+    const auto current = get(id);
+    if (!current) throw SupervisorError("JOB_NOT_FOUND", "job does not exist on node");
+    return *current;
+}
+
+JobRecord NodeSupervisor::update_dev_lease(const std::string& id, int seconds) {
+    if (seconds < 1 || seconds > limits_.dev_shell.max_session_seconds)
+        throw SupervisorError("INVALID_DEV_LEASE", "seconds must be within the node authorization limit");
+    if (!get(id)) throw SupervisorError("JOB_NOT_FOUND", "job does not exist on node");
+    JobRecord updated;
+    with_dev_shell_authorization(limits_, id, [&] {
         std::lock_guard<std::mutex> lock(entries_mutex_);
         const auto it = entries_.find(id);
         if (it == entries_.end()) throw SupervisorError("JOB_NOT_FOUND", "job does not exist on node");
-        entry = it->second;
-        entry->cancel_requested.store(true);
-        if (is_terminal(entry->job.status)) return entry->job;
+        auto& job = it->second->job;
+        if (!job.dev_shell)
+            throw SupervisorError("NOT_A_DEV_SHELL", "lease control is restricted to dedicated dev shells");
+        if (job.status != JobStatus::RUNNING || job.grants_closed)
+            throw SupervisorError("DEV_SHELL_NOT_RUNNING", "only a RUNNING dev shell accepting authorization can change its lease");
+        const auto time = now_ms();
+        if (time >= job.deadline_at_ms || job.lease_limit_at_ms <= 0)
+            throw SupervisorError("DEV_LEASE_EXPIRED", "the current authorization has expired");
+        const auto requested = time + static_cast<std::int64_t>(seconds) * 1000;
+        if (requested > job.lease_limit_at_ms)
+            throw SupervisorError("DEV_LEASE_LIMIT", "requested lease exceeds the node's absolute session limit");
+        if (job.lease_changes.size() >= 64)
+            job.lease_changes.erase(job.lease_changes.begin());
+        job.lease_changes.push_back({"client_lease_update", time, job.deadline_at_ms, requested});
+        job.deadline_at_ms = requested;
+        job.updated_at_ms = time;
+        ++job.node_revision;
+        persist(*it->second);
+        updated = job;
+    });
+    return updated;
+}
+
+DevShellGrant NodeSupervisor::create_dev_shell_grant(const std::string& id,
+                                                     const std::string& public_key) {
+    const auto job = get(id);
+    if (!job) throw SupervisorError("JOB_NOT_FOUND", "job does not exist on node");
+    if (!job->dev_shell)
+        throw SupervisorError("NOT_A_DEV_SHELL", "shell grants are restricted to dedicated dev shells");
+    try {
+        return issue_dev_shell_grant(limits_, *job, public_key);
+    } catch (const std::invalid_argument& error) {
+        throw SupervisorError("INVALID_SSH_PUBLIC_KEY", error.what());
     }
-    runner_->stop(entry->job);
-    return entry->job;
 }
 
 LogChunk NodeSupervisor::logs(const std::string& id, std::uint64_t cursor,
@@ -433,16 +575,23 @@ std::optional<std::filesystem::path> NodeSupervisor::artifact(
 
 void NodeSupervisor::prune(std::int64_t older_than_ms) {
     std::vector<fs::path> remove;
-    {
-        std::lock_guard<std::mutex> lock(entries_mutex_);
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (is_terminal(it->second->job.status) &&
-                it->second->job.finished_at_ms > 0 &&
-                it->second->job.finished_at_ms < older_than_ms) {
-                remove.push_back(job_directory(it->first));
-                it = entries_.erase(it);
-            } else ++it;
-        }
+    for (const auto& candidate : jobs()) {
+        if (!is_terminal(candidate.status) || candidate.finished_at_ms <= 0 ||
+            candidate.finished_at_ms >= older_than_ms) continue;
+        const auto prune_one = [&] {
+            std::lock_guard<std::mutex> lock(entries_mutex_);
+            const auto it = entries_.find(candidate.id);
+            if (it == entries_.end() || !is_terminal(it->second->job.status) ||
+                it->second->job.finished_at_ms != candidate.finished_at_ms) return;
+            // Revoke before metadata and the per-job lock disappear.
+            if (candidate.dev_shell) revoke_dev_shell_grants(limits_, candidate.id);
+            remove.push_back(job_directory(it->first));
+            entries_.erase(it);
+        };
+        if (candidate.dev_shell)
+            with_dev_shell_authorization(limits_, candidate.id, prune_one);
+        else
+            prune_one();
     }
     std::error_code ignored;
     for (const auto& path : remove) fs::remove_all(path, ignored);
@@ -454,11 +603,27 @@ void NodeSupervisor::stop() {
         if (stopping_ && active_workers_ == 0) return;
         stopping_ = true;
     }
+    std::vector<std::string> unfinished;
     {
         std::lock_guard<std::mutex> lock(entries_mutex_);
-        for (auto& [id, entry] : entries_) {
-            (void)id;
-            if (!is_terminal(entry->job.status)) entry->cancel_requested.store(true);
+        for (const auto& [id, entry] : entries_) {
+            if (!is_terminal(entry->job.status)) {
+                // Set the worker-visible fallback before a per-job lock or disk
+                // failure can make the richer cancellation path throw.
+                entry->cancel_requested.store(true);
+                unfinished.push_back(id);
+            }
+        }
+    }
+    for (const auto& id : unfinished) {
+        try { cancel(id); } catch (...) {
+            // Still request container/runner termination even when the durable
+            // authorization lock cannot be acquired. Worker finish remains the
+            // final state reconciliation path.
+            try {
+                const auto current = get(id);
+                if (current && !is_terminal(current->status)) runner_->stop(*current);
+            } catch (...) {}
         }
     }
     std::unique_lock<std::mutex> lock(workers_mutex_);
@@ -502,6 +667,11 @@ bool NodeService::register_node() {
               {"owner_id", config_.owner_id}, {"devices", supervisor_.devices()},
               {"price_micros_per_hour", config_.initial_price_micros_per_hour},
               {"currency", config_.currency}};
+    if (config_.dev_shell.enabled) {
+        body["dev_shell"] = DevShellEndpoint{config_.dev_shell.ssh_host,
+            config_.dev_shell.ssh_port, config_.dev_shell.ssh_user,
+            config_.dev_shell.ssh_host_public_key, config_.dev_shell.max_session_seconds};
+    }
     if (!requested_id.empty()) body["node_id"] = requested_id;
     const auto response = ApiClient(config_.manager_url, credential).post(
         "/v1/nodes/register", body);
@@ -553,6 +723,41 @@ void NodeService::install_routes() {
             send_json(response, 200, to_json(*job));
         } catch (const std::exception& error) {
             send_error(response, 400, "INVALID_JOB_ID", error.what());
+        }
+    });
+    server_.Post(R"(/v1/internal/jobs/([^/]+)/dev-shell/grants)", [this](const httplib::Request& request, httplib::Response& response) {
+        if (!authorized(request)) return send_error(response, 401, "UNAUTHORIZED", "valid node bearer token required");
+        try {
+            const auto body = json::parse(request.body);
+            const auto grant = supervisor_.create_dev_shell_grant(
+                request.matches[1], body.at("public_key").get<std::string>());
+            send_json(response, 201, json(grant));
+        } catch (const SupervisorError& error) {
+            const int status = error.code == "JOB_NOT_FOUND" ? 404 :
+                ((error.code == "DEV_SHELL_NOT_RUNNING" || error.code == "NOT_A_DEV_SHELL" ||
+                  error.code == "DEV_SHELL_STATE_CHANGED") ? 409 : 400);
+            send_error(response, status, error.code, error.what(), error.retryable);
+        } catch (const json::exception& error) {
+            send_error(response, 400, "INVALID_JSON", error.what());
+        } catch (const std::exception& error) {
+            send_error(response, 500, "SSH_GRANT_STORAGE", error.what());
+        }
+    });
+    server_.Patch(R"(/v1/internal/jobs/([^/]+)/dev-shell/lease)", [this](const httplib::Request& request, httplib::Response& response) {
+        if (!authorized(request)) return send_error(response, 401, "UNAUTHORIZED", "valid node bearer token required");
+        try {
+            const auto body = json::parse(request.body);
+            const auto job = supervisor_.update_dev_lease(
+                request.matches[1], body.at("seconds").get<int>());
+            send_json(response, 200, to_json(job));
+        } catch (const SupervisorError& error) {
+            const int status = error.code == "JOB_NOT_FOUND" ? 404 :
+                ((error.code == "DEV_SHELL_NOT_RUNNING" || error.code == "NOT_A_DEV_SHELL") ? 409 : 400);
+            send_error(response, status, error.code, error.what(), error.retryable);
+        } catch (const json::exception& error) {
+            send_error(response, 400, "INVALID_JSON", error.what());
+        } catch (const std::exception& error) {
+            send_error(response, 500, "DEV_LEASE_STORAGE", error.what());
         }
     });
     server_.Post(R"(/v1/internal/jobs/([^/]+)/cancel)", [this](const httplib::Request& request, httplib::Response& response) {

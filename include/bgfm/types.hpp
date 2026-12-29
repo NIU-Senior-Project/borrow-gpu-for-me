@@ -67,6 +67,42 @@ struct Artifact {
     std::string sha256;
 };
 
+struct LeaseChange {
+    std::string action;
+    std::int64_t changed_at_ms = 0;
+    std::int64_t previous_deadline_at_ms = 0;
+    std::int64_t new_deadline_at_ms = 0;
+};
+
+struct DevShellEndpoint {
+    std::string ssh_host;
+    int ssh_port = 22;
+    std::string ssh_user;
+    std::string ssh_host_public_key;
+    int max_session_seconds = 14400;
+};
+
+struct DevShellGrant {
+    std::string id;
+    std::string job_id;
+    std::string public_key;
+    std::int64_t expires_at_ms = 0;
+};
+
+struct DevShellNodeConfig {
+    bool enabled = false;
+    std::string ssh_host;
+    int ssh_port = 22;
+    std::string ssh_user;
+    std::string ssh_host_public_key;
+    std::string authorized_keys_file;
+    std::string agent_binary = "/usr/local/bin/bgfm-node-agent";
+    std::string config_path = "/etc/bgfm/node.json";
+    std::string shell_path = "/bin/bash";
+    int max_session_seconds = 14400;
+    int grant_seconds = 300;
+};
+
 struct UsageRecord {
     std::string job_id;
     std::string owner_id;
@@ -99,6 +135,19 @@ struct JobRecord {
     std::string currency;
     std::int64_t runtime_ms = 0;
     std::vector<Artifact> artifacts;
+    bool dev_shell = false;
+    // Node-owned, monotonically increasing metadata revision. Manager-local
+    // transitions never invent a newer node revision.
+    std::uint64_t node_revision = 0;
+    // Persisted before cancellation/stop revokes grants. Forced entry checks
+    // this again under the same per-job authorization lock used by the Node.
+    bool grants_closed = false;
+    // Durable Manager cancellation intent. Node snapshots cannot clear it;
+    // assigned jobs are polled/cancel-reconciled until a terminal response.
+    bool cancel_requested = false;
+    std::int64_t lease_limit_at_ms = 0;
+    // The latest 64 events bound per-job state and whole-snapshot write cost.
+    std::vector<LeaseChange> lease_changes;
 };
 
 struct NodeRecord {
@@ -113,6 +162,7 @@ struct NodeRecord {
     bool draining = false;
     std::int64_t price_micros_per_hour = 0;
     std::string currency = "USD";
+    std::optional<DevShellEndpoint> dev_shell;
 };
 
 void from_json(const json& j, User& value);
@@ -123,6 +173,12 @@ void to_json(json& j, const GpuDevice& value);
 void from_json(const json& j, GpuDevice& value);
 void to_json(json& j, const Artifact& value);
 void from_json(const json& j, Artifact& value);
+void to_json(json& j, const LeaseChange& value);
+void from_json(const json& j, LeaseChange& value);
+void to_json(json& j, const DevShellEndpoint& value);
+void from_json(const json& j, DevShellEndpoint& value);
+void to_json(json& j, const DevShellGrant& value);
+void from_json(const json& j, DevShellGrant& value);
 json to_json(const JobRecord& value);
 JobRecord job_from_json(const json& value);
 json to_json(const NodeRecord& value, bool include_secret = false);

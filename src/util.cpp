@@ -198,6 +198,11 @@ std::string percent_decode(const std::string& value) {
     return output;
 }
 
+std::string ssh_known_hosts_name(const std::string& host, int port) {
+    if (port == 22) return host;
+    return "[" + host + "]:" + std::to_string(port);
+}
+
 std::string host_from_url(const std::string& url) {
     const auto scheme = url.find("://");
     if (scheme == std::string::npos) return "";

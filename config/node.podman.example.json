@@ -2,7 +2,7 @@
   "manager_url": "http://127.0.0.1:8080",
   "bind_host": "127.0.0.1",
   "bind_port": 8081,
-  "state_directory": "./data/node",
+  "state_directory": "/var/lib/bgfm/node",
   "node_name": "rocm-node-1",
   "owner_id": "alice",
   "join_token": "REPLACE_WITH_THE_SAME_RANDOM_NODE_JOIN_TOKEN",
@@ -11,7 +11,7 @@
   ],
   "runner": {
     "backend": "podman",
-    "podman_binary": "podman",
+    "podman_binary": "/usr/bin/podman",
     "require_rootless": true,
     "require_isolated_runtime": false,
     "require_image_digest": true,
@@ -21,6 +21,19 @@
     "memory_limit": "16g",
     "pids_limit": "512",
     "tmpfs_limit": "256m"
+  },
+  "dev_shell": {
+    "enabled": false,
+    "ssh_host": "gpu-node.example.internal",
+    "ssh_port": 22,
+    "ssh_user": "bgfm-shell",
+    "ssh_host_public_key": "REPLACE_WITH_THE_ED25519_HOST_PUBLIC_KEY",
+    "authorized_keys_file": "/home/bgfm-shell/.ssh/authorized_keys",
+    "agent_binary": "/usr/local/bin/bgfm-node-agent",
+    "config_path": "/etc/bgfm/node.json",
+    "shell_path": "/bin/bash",
+    "max_session_seconds": 14400,
+    "grant_seconds": 300
   },
   "max_log_bytes": 1048576,
   "max_artifact_files": 16,

@@ -42,10 +42,36 @@ paths:
         '200': {description: Sanitized node}
         '403': {ref: '#/components/responses/Forbidden'}
         '404': {ref: '#/components/responses/NotFound'}
+  /v1/dev-shells:
+    post:
+      security: [{bearerAuth: []}]
+      description: |
+        Submit exactly one dedicated interactive environment. The same JobSpec fields are
+        accepted, but script is replaced by a managed keepalive. max_runtime_seconds is the
+        initial lease; nodes must advertise dev-shell support and an adequate absolute limit.
+        Idempotency keys are scoped to this operation and cannot be reused for /v1/jobs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf: [{$ref: '#/components/schemas/JobSpec'}]
+      parameters:
+        - {in: header, name: Idempotency-Key, required: false, schema: {type: string, minLength: 8, maxLength: 128}}
+      responses:
+        '200': {description: Existing dev shell returned for the same owner, key and effective specification}
+        '202': {description: Persistent dev-shell job with dev_shell=true, normally QUEUED}
+        '400': {ref: '#/components/responses/BadRequest'}
+        '401': {ref: '#/components/responses/Unauthorized'}
+        '409': {description: The same idempotency key was used with a job or different effective content}
   /v1/jobs:
     post:
       security: [{bearerAuth: []}]
-      description: Submit exactly one bounded job; Idempotency-Key is supported.
+      description: |
+        Submit exactly one bounded job. Idempotency keys are scoped to the operation kind:
+        a key already used by /v1/dev-shells cannot be reused for a batch job.
+      parameters:
+        - {in: header, name: Idempotency-Key, required: false, schema: {type: string, minLength: 8, maxLength: 128}}
       requestBody:
         required: true
         content:
@@ -71,10 +97,16 @@ paths:
   /v1/jobs/{jobId}/cancel:
     post:
       security: [{bearerAuth: []}]
+      description: |
+        Persist cancellation intent independently of remote node I/O. A compare-and-swap prevents a delayed dispatch response from reviving canceled work;
+        assigned jobs are reconciled to a terminal node record. cancel_requested=true closes
+        new dev-shell grants and lease changes while final confirmation is pending.
       parameters: [{$ref: '#/components/parameters/JobId'}]
       responses:
-        '200': {description: Current job after idempotent cancellation request}
+        '200': {description: Current terminal job after local or idempotent cancellation}
+        '202': {description: Node confirmed cancellation; terminal state is reconciled asynchronously}
         '404': {ref: '#/components/responses/NotFound'}
+        '503': {description: Cancellation intent is durable but node confirmation is pending; the structured error is retryable}
   /v1/jobs/{jobId}/logs:
     get:
       security: [{bearerAuth: []}]
@@ -100,6 +132,85 @@ paths:
         - {in: path, name: fileName, required: true, schema: {type: string}}
       responses:
         '200': {description: Recorded artifact bytes}
+        '404': {ref: '#/components/responses/NotFound'}
+  /v1/jobs/{jobId}/dev-shell/grants:
+    post:
+      security: [{bearerAuth: []}]
+      description: |
+        Issue a one-time, short-lived SSH grant for the caller's RUNNING dev shell on its
+        assigned node. The endpoint is public connection metadata; no private key or bearer
+        credential is returned. Successful SSH consumption removes the authorized key. Issuing
+        a new grant revokes the previous outstanding grant for the same job. Ordinary batch
+        jobs are rejected, and cancellation, expiry and terminal transitions close issuance.
+      parameters: [{$ref: '#/components/parameters/JobId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [public_key]
+              properties:
+                public_key:
+                  type: string
+                  pattern: '^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$'
+                  description: Canonical two-field Ed25519 public key without a comment.
+      responses:
+        '201':
+          description: Short-lived grant and pinned SSH endpoint. Use Cache-Control no-store.
+          headers:
+            Cache-Control: {schema: {type: string, enum: [no-store]}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DevShellGrant'}
+        '400': {ref: '#/components/responses/BadRequest'}
+        '401': {ref: '#/components/responses/Unauthorized'}
+        '404': {ref: '#/components/responses/NotFound'}
+        '409': {description: Not a dedicated dev shell, not RUNNING, authorization is closed, or node support is absent}
+        '503': {description: Node did not confirm the grant; outcome may be unknown}
+  /v1/jobs/{jobId}/dev-shell/lease:
+    patch:
+      security: [{bearerAuth: []}]
+      description: |
+        Replace the RUNNING dev shell's remaining authorization with seconds from the Node
+        Agent's update time. The resulting deadline cannot exceed its absolute lease limit.
+        A transport failure leaves the outcome unknown; clients must refresh, not blindly retry.
+      parameters: [{$ref: '#/components/parameters/JobId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [seconds]
+              properties:
+                seconds: {type: integer, minimum: 1, maximum: 86400}
+      responses:
+        '200': {description: Node-confirmed job with updated deadline_at_ms and lease_changes}
+        '400': {description: Invalid seconds or a lease beyond the absolute node limit}
+        '401': {ref: '#/components/responses/Unauthorized'}
+        '404': {ref: '#/components/responses/NotFound'}
+        '409': {description: Not a dedicated RUNNING dev shell, authorization is closed, or a newer snapshot exists}
+        '503': {description: Node did not confirm the update; outcome may be unknown}
+  /v1/jobs/{jobId}/billing:
+    get:
+      security: [{bearerAuth: []}]
+      description: |
+        Owner-scoped read-only accounting projection. A started active job is a live_estimate;
+        a persisted terminal usage record is terminal_ledger. A started terminal job whose
+        ledger repair is still pending is terminal_provisional and must be refreshed; it is
+        not represented as a final ledger. Actual RUNNING time and the integer dispatch-price
+        snapshot determine cost; queueing time is not billed.
+      parameters: [{$ref: '#/components/parameters/JobId'}]
+      responses:
+        '200':
+          description: Verifiable live estimate, not-started record, provisional terminal reconstruction, or terminal ledger
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BillingRecord'}
+        '401': {ref: '#/components/responses/Unauthorized'}
         '404': {ref: '#/components/responses/NotFound'}
   /v1/usage/{jobId}:
     get:
@@ -135,6 +246,60 @@ components:
         max_runtime_seconds: {type: integer, minimum: 1, maximum: 86400}
         queue_timeout_seconds: {type: integer, minimum: 1, maximum: 86400, default: 300}
         max_price_micros_per_hour: {type: integer, format: int64, minimum: 0, maximum: 1000000000000000}
+    LeaseChange:
+      type: object
+      required: [action, changed_at_ms, previous_deadline_at_ms, new_deadline_at_ms]
+      properties:
+        action: {type: string, example: client_lease_update}
+        changed_at_ms: {type: integer, format: int64, minimum: 0}
+        previous_deadline_at_ms: {type: integer, format: int64, minimum: 0}
+        new_deadline_at_ms: {type: integer, format: int64, minimum: 0}
+    DevShellEndpoint:
+      type: object
+      required: [ssh_host, ssh_port, ssh_user, ssh_host_public_key, max_session_seconds]
+      properties:
+        ssh_host: {type: string, description: Node-advertised SSH address, not the Manager streaming endpoint}
+        ssh_port: {type: integer, minimum: 1, maximum: 65535}
+        ssh_user: {type: string, description: Dedicated forced-command Unix account}
+        ssh_host_public_key: {type: string, description: Public host key for strict, per-connection verification}
+        max_session_seconds: {type: integer, minimum: 1, maximum: 86400}
+    DevShellGrant:
+      type: object
+      required: [grant_id, job_id, public_key, expires_at_ms, endpoint, cache_control]
+      properties:
+        grant_id: {type: string, pattern: '^grant_[a-f0-9]{32}$'}
+        job_id: {type: string, pattern: '^job_[a-f0-9]{32}$'}
+        public_key: {type: string, description: Public half of the caller's short-lived key}
+        expires_at_ms: {type: integer, format: int64, minimum: 1}
+        endpoint: {$ref: '#/components/schemas/DevShellEndpoint'}
+        cache_control: {type: string, enum: [no-store]}
+    BillingRecord:
+      type: object
+      required: [job_id, node_id, status, dev_shell, record_type, currency, unit_price_micros_per_hour, billable_runtime_ms, estimated_cost_micros, started_at_ms, billed_through_ms, finished_at_ms, deadline_at_ms, lease_limit_at_ms, lease_changes, rounding, milliseconds_per_hour, formula]
+      properties:
+        job_id: {type: string}
+        node_id: {type: string, description: Empty until dispatch}
+        status: {type: string, enum: [QUEUED, DISPATCHING, RUNNING, SUCCEEDED, FAILED, CANCELED, TIMED_OUT, LOST]}
+        dev_shell: {type: boolean}
+        record_type:
+          type: string
+          enum: [not_started, live_estimate, terminal_provisional, terminal_ledger]
+          description: terminal_provisional is retryable reconstruction state, never a final ledger
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        unit_price_micros_per_hour: {type: integer, format: int64, minimum: 0, description: Immutable dispatch snapshot}
+        billable_runtime_ms: {type: integer, format: int64, minimum: 0, description: Actual RUNNING milliseconds only}
+        estimated_cost_micros: {type: integer, format: int64, minimum: 0}
+        started_at_ms: {type: integer, format: int64, minimum: 0}
+        billed_through_ms: {type: integer, format: int64, minimum: 0}
+        finished_at_ms: {type: integer, format: int64, minimum: 0}
+        deadline_at_ms: {type: integer, format: int64, minimum: 0}
+        lease_limit_at_ms: {type: integer, format: int64, minimum: 0}
+        lease_changes:
+          type: array
+          items: {$ref: '#/components/schemas/LeaseChange'}
+        rounding: {type: string, enum: [ceil]}
+        milliseconds_per_hour: {type: integer, enum: [3600000]}
+        formula: {type: string, enum: ['ceil(billable_runtime_ms * unit_price_micros_per_hour / 3600000)']}
     Error:
       type: object
       required: [code, message, retryable]

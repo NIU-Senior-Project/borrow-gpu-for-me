@@ -28,6 +28,7 @@ add_library(bgfm_core
     src/manager.cpp
     src/node.cpp
     src/runner.cpp
+    src/dev_shell.cpp
 )
 target_include_directories(bgfm_core PUBLIC include)
 target_link_libraries(bgfm_core PUBLIC httplib::httplib nlohmann_json::nlohmann_json

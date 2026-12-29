@@ -30,6 +30,9 @@ void write_private_file(const fs::path& path, const std::string& data,
 std::string sha256_file(const fs::path& path);
 std::string percent_encode(const std::string& value);
 std::string percent_decode(const std::string& value);
+// OpenSSH brackets every non-default-port destination, but never a default-port
+// IPv6 address. This is solely public host-key pinning metadata.
+std::string ssh_known_hosts_name(const std::string& host, int port);
 bool is_loopback_host(const std::string& host);
 std::string host_from_url(const std::string& url);
 void require_safe_plaintext(const std::string& bind_host, bool allow_remote);

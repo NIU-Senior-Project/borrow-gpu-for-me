@@ -1,9 +1,10 @@
 # borrow-gpu-for-me
 
 `borrow-gpu-for-me` v1 是一套私有 GPU 共享叢集原型，包含持久化 Manager、
-Node Agent 與非互動式 CLI。借用者可依 GPU 數量、vendor、型號、VRAM 與價格上限
-提交腳本；節點以實際裝置 allocation 執行，提供可恢復的狀態、增量 logs、取消、
-artifact 下載與 usage ledger。
+Node Agent 與 CLI。借用者可依 GPU 數量、vendor、型號、VRAM 與價格上限提交腳本；
+節點以實際裝置 allocation 執行，提供可恢復的狀態、增量 logs、取消、artifact 下載
+與 usage ledger。可選的 dev shell 另提供一次性 SSH grant、互動終端重接、動態租約
+與即時／終態計費；獨立 Rust／GPUI Client 位於 sibling `borrow-gpu-for-me-gui`。
 
 > **安全邊界：**v1 假設使用者及工作負載受到叢集管理者信任。CPU／RAM／PID／網路等
 > 限制用來降低意外資源耗盡，**不把一般 Podman 容器及 GPU 存取宣稱為可抵抗敵意
@@ -16,8 +17,8 @@ artifact 下載與 usage ledger。
   持久化、狀態輪詢、故障恢復、定價快照與 usage ledger。
 - **`bgfm-node-agent`**：節點註冊、每節點專用憑證、GPU allocator、Job Supervisor、
   Podman/Fake backend、私有 logs 與 artifacts。
-- **`bgfm`**：`login/logout/config` 與 `nodes/jobs/submit/run/status/wait/logs/cancel/
-  artifacts/download/usage/price/drain/metrics` 命令；提交後可用 job ID 重新接入。
+- **`bgfm`**：`login/logout/config`、batch job 管理，以及 `dev-shell/lease/billing`
+  等命令；提交後可用 job ID 重新接入，dev shell 可重接自己仍在 `RUNNING` 的環境。
 
 舊版手刻 HTTP／JSON、互動式 server、`/tmp/*.done` 狀態及未使用的 proto 已移除。
 採用 cpp-httplib、nlohmann/json 與 OpenSSL；HTTP body framing、JSON escaping 及
@@ -80,6 +81,30 @@ unset BGFM_LOGIN_TOKEN
 `submit` 不等待完成；可用 `wait JOB_ID` 或之後重接。`run` 則提供提交、logs、等待
 的完整流程。可用 `--idempotency-key` 安全重試提交；同 key 不同內容會回 409。
 
+### 互動式 dev shell
+
+節點管理者必須先依 [`docs/operations.md`](docs/operations.md) 啟用專用 SSH 帳號與
+`dev_shell` capability。使用者在本地安裝 `ssh`／`ssh-keygen`，使用 digest-pinned image：
+
+```bash
+IMAGE='docker.io/rocm/dev-ubuntu-22.04@sha256:REPLACE_WITH_A_VERIFIED_FULL_DIGEST'
+./build/bgfm dev-shell --image "$IMAGE" --timeout 1800 --max-price 0
+# 離開 SSH 不會停止容器；使用上次輸出的 job ID 重接同一環境
+./build/bgfm dev-shell JOB_ID
+./build/bgfm lease JOB_ID --seconds 3600   # 設定伺服器收到更新後的剩餘授權秒數
+./build/bgfm billing JOB_ID               # 即時預估或終態 ledger
+./build/bgfm cancel JOB_ID                # 提前結束、撤銷 grants、釋放 GPU
+```
+
+`--timeout` 是初次授權時間，不能超過節點公告的絕對最長期限。每次開啟／重接都會在
+`0700` 的本機暫存目錄產生新的短效 Ed25519 金鑰，使用 strict host-key checking；
+private key 與 user token 不會放入 container。每個 job 僅保留一個未消費 grant；新 grant
+會撤銷前一個，驗證成功後即刪除，但已建立的 SSH 工作階段可持續到租約截止或取消。
+縮短或延長租約不會改變 dispatch 單價快照，也不允許 Client 修改已執行秒數或帳本；一般
+batch job 不能申請 shell grant。Node 不接受未啟用 dev shell 的排程；Manager 只將這類
+工作派給公告支援且期限足夠的節點。授權關閉、forced entry 與取消／終態使用同一個 job
+鎖，重啟及 pruning 也會先清理殘留授權。
+
 ### Client 設定與 dotfiles
 
 Client 設定統一由 `bgfm` 寫入 `${XDG_CONFIG_HOME:-$HOME/.config}/bgfm/config.json`，
@@ -101,8 +126,9 @@ Manager／Node 的保護設定則屬於服務部署，仍由 systemd 從 `/etc/b
 
 ## 執行實體 GPU
 
-生產節點只需安裝相容的 GPU driver、rootless Podman 及對應 container device
-integration；不需要 SSH/SCP/NVCC。
+一般 batch 生產節點只需安裝相容的 GPU driver、rootless Podman 及對應 container device
+integration，不需要 SSH/SCP/NVCC。只有啟用可選 dev shell 的節點才需要部署 sshd；
+container 內仍不安裝 sshd，host forced command 直接執行固定 argv 的 `podman exec`。
 
 1. 使用 `config/node.podman.example.json`。
 2. 若提供 `devices`，必須精確設定每個穩定 ID、vendor、型號、VRAM 與 AMD render node；
@@ -125,13 +151,20 @@ integration；不需要 SSH/SCP/NVCC。
 
 Node 在 heartbeat lease 到期後不會被當作 online；`drain` 可停止新工作但保留既有
 工作。Dispatch 回應不明時，Manager 會向原節點查證，不會立即跨節點重跑同一工作。
+取消會先持久化 `cancel_requested`，再與 Node 對帳；`CANCEL_NOT_CONFIRMED`／503 表示
+Node 確認仍在等待，不代表取消意圖遺失。這段期間背景 poll 會重試取消，dev shell 不再
+簽發 grant 或接受租約變更，直到收到終態。
 
 ## 價格與 usage
 
 - 價格為整數 **micro-units/hour** 與三字母 currency，不使用浮點金額。
 - `--max-price` 為借用者接受的最高時價；預設 0，只會選免費節點。
 - 調度時保存價格快照，之後改價不影響既有工作。
-- `usage` 記錄 `RUNNING` 毫秒數與向上取整的預估成本，不包含排隊時間。
+- `usage` 記錄 `RUNNING` 毫秒數與向上取整的預估成本，不包含排隊時間；公式為
+  `ceil(billable_runtime_ms * unit_price_micros_per_hour / 3600000)`。
+- `billing JOB` 對 `RUNNING` 工作提供同一公式的 `live_estimate`，終態則以持久
+  `terminal_ledger` 為準；若終態帳本曾寫入中斷，會明確回報 `terminal_provisional` 並由
+  Manager 啟動／背景流程補齊，不假稱最終帳本。開發環境保留最近 64 筆租約異動供核對。
 - Ledger 是可稽核的使用量預估，**不是金流結帳系統或不可否認證明**。
 
 ## 認證、TLS 與設定

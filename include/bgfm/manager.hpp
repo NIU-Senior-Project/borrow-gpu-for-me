@@ -46,7 +46,8 @@ public:
 private:
     std::optional<User> authenticate(const httplib::Request& request) const;
     bool authorize_job(const httplib::Request& request, httplib::Response& response,
-                       const std::string& job_id, JobRecord& job);
+                       const std::string& job_id, JobRecord& job,
+                       std::optional<UsageRecord>* usage = nullptr);
     void install_routes();
     void background_loop();
     void dispatch_once();

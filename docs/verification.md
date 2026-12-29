@@ -145,3 +145,50 @@ Podman enabled and 2/2 CTest entries** before the successful deployment retry.
 This verifies one real GPU mapping and ROCm/HIP execution path on this host/image pair.
 Multi-GPU assignment isolation and other GPU models, images or runtimes remain outside the
 scope of this single-device acceptance.
+
+## Real OpenSSH/Podman dev-shell acceptance — 2026-12-29
+
+`scripts/dev_shell_acceptance.py` launched the actual Manager, Node Agent, an unprivileged
+OpenSSH `sshd` with `StrictModes yes`, the product CLI, and a real digest-pinned rootless
+Podman container. The configured AMD device was the RX 9070 XT / renderD128 allocation
+listed above; no GPU kernel was claimed by this Debian shell test.
+
+The passing job `job_e2fd32ce7c3ab45ab6d79c09c90c2b42` produced
+`BGFM_REAL_DEV_SHELL_ACCEPTANCE_PASS` and verified interactive PTY commands and `/work`,
+fresh-key reattachment, cross-user 404, lease extension, live estimate and terminal ledger,
+independent integer ceiling recomputation, consumed-grant replay rejection using the exact
+same OpenSSH key, natural grant-expiry rejection, terminal authorized-key cleanup and
+absence of generated credentials in service logs. The test uses redacted failure diagnostics
+and removes its private temporary state.
+
+This acceptance initially exposed an OpenSSH UTC-expiry interoperability issue: generated
+`expiry-time` values now end in `Z`. A stricter test also confirmed that terminal runner
+runtime may precede wall-clock finalization slightly, so clients verify it does not exceed
+the start/finish window rather than incorrectly requiring equality. Neither result changes
+or substitutes for the separate `HIP_VECTOR_ADD_PASS value=42` GPU-computation evidence.
+
+### Final concurrency, recovery and client regression rerun
+
+The final security follow-up on the same day added deterministic regressions for a cancel
+winning before a delayed dispatch acknowledgement, an early node 404 followed by a second
+cancel, stale LOST decisions racing a newer lease, Store compare-and-swap behavior,
+recovery cleanup throwing after the durable authorization barrier, and artifact recovery
+on the next successful restart. Dev-shell configuration also rejects relative state paths.
+A cancellation API test accepts the documented retryable `CANCEL_NOT_CONFIRMED` outcome and
+then requires the asynchronously reconciled terminal record rather than assuming every
+node acknowledgement is immediate.
+
+A newly cleaned Release build and the separate AddressSanitizer build each passed **37/37
+C++ tests with the opt-in real no-GPU Podman test enabled and 2/2 CTest entries**. The real
+OpenSSH/rootless-Podman acceptance was repeated after these changes and passed as job
+`job_7ac6281d8a89a522981fbcbe123709f5`, with the same independent terminal-ledger and
+credential-redaction checks listed above. These execution checks do not replace the distinct
+ROCm kernel acceptance record.
+
+The independent sibling GPUI client passed `cargo fmt --check`, strict all-target/all-feature
+Clippy, **19 library tests, 3 GPUI smoke tests** (the opt-in live test remained ignored by
+default), and a locked release build. Its cancellation regression verifies that a persisted
+`cancel_requested` job cannot launch another terminal or submit a lease change while the
+terminal response is pending. Its earlier opt-in read-only live acceptance against
+`job_4fbfbc2a019fab49b572f710202b53e6` verified billing, 162 log bytes and both artifact
+SHA-256 digests without submitting new work.

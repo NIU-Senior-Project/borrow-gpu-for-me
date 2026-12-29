@@ -56,6 +56,121 @@ Without `BGFM_PODMAN_TEST_IMAGE`, this hardware/runtime-dependent test is skippe
 Passing it validates Podman behavior only; it does not validate GPU mapping or any
 CUDA/ROCm workload.
 
+## Interactive dev-shell SSH service
+
+Dev shells are disabled by default. They require OpenSSH (`sshd`) on the node host and
+`ssh`/`ssh-keygen` on the user's workstation. Do **not** install `sshd` in workload
+containers and do not route terminal streams through the Manager.
+
+The SSH login account and the long-running Node Agent must be the **same Unix UID**.
+This is required both for exclusive management of that account's `authorized_keys` and
+for access to the same rootless Podman containers. Do not use root, sudo, a setuid
+helper, or a user's general-purpose login account. The account can have a regular
+`/bin/sh` login shell because every authorized BGFM key is restricted to a fixed forced
+command; do not add unrelated unrestricted keys to its `authorized_keys` file.
+
+Starting from `config/node.podman.example.json`, fill in the `dev_shell` object and set
+`enabled=true` only after the account and paths exist:
+
+- `state_directory`: absolute path when dev shells are enabled. The long-running Agent and
+  independently invoked SSH forced command must resolve the same protected metadata,
+  regardless of their working directories.
+- `ssh_user`: dedicated account such as `bgfm-shell`; adapt the Node Agent systemd
+  `User`, state/home paths and device/cgroup setup to that same account.
+- `authorized_keys_file`: absolute path, normally `/home/bgfm-shell/.ssh/authorized_keys`.
+  Pre-create its parent as a regular directory owned by the service UID and satisfying SSH
+  `StrictModes`; BGFM deliberately does not chmod an administrator-controlled parent.
+  BGFM owns only lines ending in the exact `bgfm-dev-shell:grant_<id>` marker and preserves
+  other lines during atomic, size-bounded updates.
+- `agent_binary`, `config_path` and `runner.podman_binary`: absolute paths with no
+  whitespace or shell quoting. SSH forwarding cannot select a remote Podman through
+  connection environment variables. The forced process reads the same protected node
+  configuration and must not accept a caller-selected path.
+- `ssh_host`, `ssh_port`: SSH address reachable by clients, independently of Manager HTTP.
+- `ssh_host_public_key`: only the public `ssh-ed25519 ...` host key. Obtain it from the
+  host's `/etc/ssh/ssh_host_ed25519_key` through an authenticated administrative channel
+  and verify its fingerprint out of band. Do not substitute an unverified `ssh-keyscan`.
+- `shell_path`: existing in-container shell, normally `/bin/bash`.
+- `max_session_seconds`: absolute container lifetime ceiling. `grant_seconds` is the much
+  shorter window in which one new key can authenticate, not a rolling backdoor lifetime.
+
+Initialize the dedicated file with account ownership and private modes, for example:
+
+```bash
+sudo install -d -o bgfm-shell -g bgfm-shell -m 0700 /home/bgfm-shell/.ssh
+sudo install -o bgfm-shell -g bgfm-shell -m 0600 /dev/null \
+  /home/bgfm-shell/.ssh/authorized_keys
+sudo ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key  # verify, then copy public key to config
+```
+
+Use host `sshd` policy as defense in depth (after confirming these directives are valid
+in a `Match` block for the installed OpenSSH version):
+
+```text
+Match User bgfm-shell
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    DisableForwarding yes
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY yes
+```
+
+Run `sshd -t` and reload through the operating system's service manager. Keep
+`StrictModes yes`. The generic systemd unit's `ProtectHome`/`ReadWritePaths` settings
+intentionally do not grant access to this file; adapt them explicitly for the chosen
+account and path rather than silently weakening an unrelated home-directory policy.
+
+Each user CLI launch generates a new key below a mode-0700 temporary directory, sends
+only its public key over the authenticated Manager API, and pins the advertised host key
+in a temporary `known_hosts`. OpenSSH uses `BatchMode=yes`, disables password prompts and
+forwarding, and requests `bgfm-dev-shell GRANT_ID`. Only one outstanding grant exists per
+job: issuing a replacement revokes the previous key and grant file. The authorized key has
+`restrict,pty,expiry-time=...Z` and a fixed forced command. Forced entry additionally
+requires `SSH_CONNECTION`, `SSH_TTY`, the exact original command, a live job and a valid
+one-time grant. It consumes the grant before replacing itself with fixed-argv
+`podman exec --interactive --tty --workdir /work CONTAINER /bin/bash`. The forced process
+revalidates persisted authorization after container readiness and immediately before exec.
+
+The initial `--timeout` and subsequent `lease JOB --seconds N` values are bounded by
+`max_session_seconds` measured from the original RUNNING start. The Node Agent applies
+its latest dynamic deadline even while a deadline wait is already in progress. Closing
+SSH leaves the job alive; reconnecting needs a fresh key and grant. Manager cancellation
+first persists `cancel_requested`; even a retryable `CANCEL_NOT_CONFIRMED` / HTTP 503 means
+new grants and lease changes are closed while background reconciliation continues toward
+the node terminal state. Node cancellation then durably closes grant issuance before
+stopping the container (including attached sessions), removes authorized keys and releases
+devices. Grant issue, lease changes, terminal transitions and forced entry share a per-job
+lock; lease audit retains only the latest 64 changes. Deadline expiry follows the same
+terminal cleanup.
+
+A Node Agent restart deliberately reconciles unfinished jobs as failed rather than claiming
+terminal reattachment survives a container restart. It persists that terminal authorization
+barrier and revokes keys **before** fallible container cleanup. A cleanup failure therefore
+fails startup closed but does not preserve an entry path; a later successful restart retries
+artifact recovery for the `NODE_RESTARTED` record. Startup and retention pruning also revoke
+any leftover keys before removing protected job metadata.
+
+Test the actual implementation with a local unprivileged `sshd` and real rootless Podman:
+
+```bash
+podman pull docker.io/library/debian:13-slim
+DIGEST=$(podman image inspect docker.io/library/debian:13-slim --format '{{.Digest}}')
+python3 scripts/dev_shell_acceptance.py --build-dir build \
+  --image "docker.io/library/debian@${DIGEST}" \
+  --vendor AMD --device-id amd-0 --gpu-model 'AMD Radeon RX 9070 XT' \
+  --memory-mb 16304 --render-node /dev/dri/renderD128
+```
+
+The test checks interactive PTY input and `/work`, reconnect with a fresh key, direct replay
+rejection, natural grant expiry, owner 404s, lease extension, independently recomputed
+live/final billing, credential-free service logs and terminal grant cleanup. The
+container receives the configured devices, but this script does **not** compile or execute
+a GPU kernel. Perform the separate vendor workload acceptance below before claiming ROCm
+or CUDA support. Never use the Fake backend as evidence for this test.
+
 ## Retention
 
 Manager state and node job directories have independent retention settings. Cleanup
