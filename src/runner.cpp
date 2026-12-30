@@ -161,6 +161,10 @@ public:
                 arguments.push_back("nvidia.com/gpu=" + device.id);
             } else if (device.vendor == "AMD") {
                 if (!amd) {
+                    // Device nodes commonly require render/video supplementary
+                    // groups. Rootless Podman drops those groups by default.
+                    arguments.push_back("--group-add");
+                    arguments.push_back("keep-groups");
                     arguments.push_back("--device");
                     arguments.push_back("/dev/kfd");
                     amd = true;

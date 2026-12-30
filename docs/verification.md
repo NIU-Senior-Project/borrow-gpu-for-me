@@ -192,3 +192,23 @@ default), and a locked release build. Its cancellation regression verifies that 
 terminal response is pending. Its earlier opt-in read-only live acceptance against
 `job_4fbfbc2a019fab49b572f710202b53e6` verified billing, 162 log bytes and both artifact
 SHA-256 digests without submitting new work.
+
+The deployment follow-up also adds a fake-Podman argv regression proving that AMD allocation
+uses `--group-add keep-groups`, supplies KFD once, and exposes only the selected render nodes.
+It is an argument/construction test, not a real device-accessibility or GPU-computation check.
+Fresh installations additionally need the service-UID device access preflight and Podman 4.3+
+described in the deployment guide; a live HIP/CUDA workload remains mandatory for hardware
+acceptance.
+
+### One-click deployment tooling — 2026-12-30
+
+`test/deploy_test.py` adds 26 standard-library offline unit tests for topology and digest
+validation, preflight argument rejection, secret 0700/0600 storage and reuse, non-secret remote
+argv, trusted host-key
+comparison, authenticated inventory/capability checks, unfinished-job restart protection,
+subordinate ID allocation, root-owned service configuration, token redaction, and explicit
+`/run/user/UID`/D-Bus paths. These are registered as the additional `bgfm-deployment-tests`
+CTest entry. They do not modify or connect to the live deployment. Actual new-cluster
+installation and its real GPU/OpenSSH acceptance remain a separate operator procedure in
+[deployment.md](deployment.md); successful offline tests are not evidence that either has
+run on a particular production host.

@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "name": "example-gpu-cluster",
+  "manager": {
+    "ssh_host": "REPLACE_WITH_TRUSTED_MANAGER_SSH_ALIAS",
+    "service_user": "bgfm-manager",
+    "bind_host": "192.0.2.10",
+    "bind_port": 18080,
+    "advertised_url": "http://manager.example.internal:18080",
+    "heartbeat_lease_ms": 5000,
+    "lost_after_ms": 12000,
+    "poll_interval_ms": 100,
+    "retention_seconds": 86400,
+    "allow_insecure_remote_http": false
+  },
+  "node": {
+    "ssh_host": "REPLACE_WITH_TRUSTED_NODE_SSH_ALIAS",
+    "service_user": "bgfm-shell",
+    "bind_host": "192.0.2.11",
+    "bind_port": 18081,
+    "callback_url": "http://node.example.internal:18081",
+    "node_name": "rocm-node-1",
+    "owner_id": "alice",
+    "devices": [
+      {
+        "id": "amd-0",
+        "vendor": "AMD",
+        "model": "REPLACE_WITH_EXACT_GPU_MODEL",
+        "memory_mb": 16304,
+        "render_node": "/dev/dri/renderD128"
+      }
+    ],
+    "runner": {
+      "allowed_image_prefixes": ["docker.io/rocm/"],
+      "cpu_limit": "4.0",
+      "memory_limit": "16g",
+      "pids_limit": "512"
+    },
+    "dev_shell": {
+      "enabled": true,
+      "ssh_host": "gpu-node.example.internal",
+      "ssh_port": 22,
+      "shell_path": "/bin/bash",
+      "max_session_seconds": 14400,
+      "grant_seconds": 300
+    },
+    "initial_price_micros_per_hour": 0,
+    "currency": "USD",
+    "allow_insecure_remote_http": false,
+    "images": [
+      "docker.io/rocm/dev-ubuntu-22.04@sha256:b852faa262019f33dbc503c84e790d6340f796771a466491c554bb71fa4b7ccc"
+    ]
+  },
+  "users": [
+    {"id": "alice", "roles": ["user", "admin"]}
+  ]
+}

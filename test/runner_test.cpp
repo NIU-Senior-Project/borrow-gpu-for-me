@@ -97,6 +97,52 @@ TEST(PodmanRunner, LogSinkFailureStopsAndReapsChild) {
     fs::remove_all(root);
 }
 
+TEST(PodmanRunner, AmdPreservesGroupsAndPassesOnlyExactAllocatedDevices) {
+    const auto root = fs::temp_directory_path() / ("bgfm-amd-arguments-" + random_hex(8));
+    secure_create_directories(root);
+    const auto fake_podman = root / "fake-podman";
+    const auto arguments_path = root / "arguments.txt";
+    const std::string script =
+        "#!/bin/sh\n"
+        "if [ \"$1\" = run ]; then\n"
+        "  printf '%s\\n' \"$@\" > '" + arguments_path.string() + "'\n"
+        "fi\n"
+        "if [ \"$1\" = container ] && [ \"$2\" = exists ]; then\n"
+        "  exit 1\n"
+        "fi\n"
+        "exit 0\n";
+    write_private_file(fake_podman, script, 0700);
+    RunnerPolicy policy;
+    policy.backend = "podman";
+    policy.podman_binary = fake_podman.string();
+    policy.require_rootless = false;
+    policy.require_image_digest = false;
+    auto runner = make_runner(policy);
+    JobRecord job;
+    job.id = "job_0123456789abcdef0123456789abcdef";
+    job.spec.image = "unused.example/image:latest";
+    job.spec.script = "true";
+    job.deadline_at_ms = now_ms() + 10000;
+    std::atomic<bool> canceled{false};
+    std::vector<GpuDevice> devices{
+        {"amd-0", "AMD", "test GPU 0", 16304, "/dev/dri/renderD128"},
+        {"amd-1", "AMD", "test GPU 1", 16304, "/dev/dri/renderD129"},
+    };
+    std::string logs;
+    const auto result = runner->run(job, root, devices, canceled,
+        [&](const std::string& text) { logs += text; });
+    EXPECT_EQ(result.exit_code, 0) << logs;
+    const auto arguments = read_text_file(arguments_path, 16384);
+    EXPECT_NE(arguments.find("--group-add\nkeep-groups\n"), std::string::npos);
+    const auto kfd = arguments.find("/dev/kfd\n");
+    ASSERT_NE(kfd, std::string::npos);
+    EXPECT_EQ(arguments.find("/dev/kfd\n", kfd + 1), std::string::npos);
+    EXPECT_NE(arguments.find("/dev/dri/renderD128\n"), std::string::npos);
+    EXPECT_NE(arguments.find("/dev/dri/renderD129\n"), std::string::npos);
+    EXPECT_EQ(arguments.find("/dev/dri/renderD130\n"), std::string::npos);
+    fs::remove_all(root);
+}
+
 TEST(PodmanReal, NoGpuPolicyAndLifecycle) {
     const char* configured_image = std::getenv("BGFM_PODMAN_TEST_IMAGE");
     if (!configured_image || !*configured_image)

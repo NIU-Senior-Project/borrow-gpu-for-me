@@ -30,7 +30,10 @@ The Podman backend passes an argv vector directly to `exec`, never through a hos
 shell. The script is mounted as a file. Default flags include a private container
 name, `--network none`, dropped capabilities, no-new-privileges, read-only root,
 bounded tmpfs, PID/memory/CPU limits, explicit work mount and exact allocated devices.
-AMD jobs expose the configured render node plus KFD, not all render devices.
+AMD jobs expose the configured render node plus KFD, not all render devices. They also pass
+`--group-add keep-groups` so the Node service account's render/video supplementary groups
+remain effective in rootless containers (Podman 4.3+); this does not grant the job host SSH
+access or expose unallocated render nodes.
 
 Rootless and isolated-runtime preflight are configurable. Enabling the latter is a
 fail-closed assertion about externally configured runtime support, not a test that
@@ -187,6 +190,12 @@ service. API paths are versioned under `/v1`. A rolling upgrade must preserve th
 Example systemd units are templates, not claims of distribution-specific hardening.
 They run with a dedicated account and private state directory. A deployment must also
 configure HTTPS, firewall policy, log collection and GPU runtime prerequisites.
+
+For a new single-Manager/single-Node installation, `scripts/deploy_cluster.py` automates
+the build/upload/account/SSH/systemd/registration sequence from a non-secret topology.
+It refuses to adopt unrelated services or restart while jobs are unfinished, and preserves
+its private initial tokens and Node state across reruns. See [deployment.md](deployment.md)
+for exact prerequisites, storage locations and its hardware acceptance boundary.
 
 ## Hardware acceptance checklist
 

@@ -46,6 +46,18 @@ python3 scripts/acceptance.py --build-dir build
 非零 exit、timeout、cancel、drain、CLI run、乾淨關機與 Manager 重啟後的持久紀錄。
 Fake backend **沒有**執行容器，也不代表實體 GPU 驗證通過。
 
+## 一鍵部署新的 Manager＋GPU Node
+
+準備一份不含 token 的拓樸與已確認 host key 的管理 SSH alias，即可部署專用帳號、rootless Podman、SSH、systemd 與初始身分：
+
+```bash
+cp config/deployment.example.json /secure/path/cluster.json
+$EDITOR /secure/path/cluster.json
+python3 scripts/deploy_cluster.py --topology /secure/path/cluster.json --client-user alice
+```
+
+私有 token 保存在 controller 的 `0700` state 目錄，不會進入 topology、一般 log 或命令列。請先閱讀 **[一鍵部署指南](docs/deployment.md)** 的系統必要條件、網路政策與真實 GPU 驗收界線。此入口用於全新的一 Manager＋一 Node，不會自動接管現有 BGFM 部署。
+
 ## 快速啟動開發用 Fake 節點
 
 1. 複製 `config/manager.example.json`、`config/node.fake.example.json` 到 repo 外的

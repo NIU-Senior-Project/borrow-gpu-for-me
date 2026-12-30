@@ -67,4 +67,7 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/acceptance.py
                 --build-dir ${CMAKE_BINARY_DIR})
     set_tests_properties(bgfm-cli-acceptance PROPERTIES TIMEOUT 90)
+    add_test(NAME bgfm-deployment-tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/deploy_test.py)
+    set_tests_properties(bgfm-deployment-tests PROPERTIES TIMEOUT 30)
 endif()
