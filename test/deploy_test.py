@@ -419,8 +419,11 @@ class HostTests(unittest.TestCase):
         real_path = host.Path
 
         class Device:
+            def __init__(self, path):
+                self.path = path
+
             def __str__(self):
-                return "/dev/kfd"
+                return self.path
 
             def is_symlink(self):
                 return False
@@ -431,8 +434,8 @@ class HostTests(unittest.TestCase):
             def stat(self):
                 return types.SimpleNamespace(st_gid=0, st_mode=stat.S_IFCHR | 0o660)
 
-        with mock.patch.object(host, "Path", side_effect=lambda value: Device()
-                               if str(value) == "/dev/kfd" else real_path(value)), \
+        with mock.patch.object(host, "Path", side_effect=lambda value: Device(str(value))
+                               if str(value).startswith("/dev/") else real_path(value)), \
                 mock.patch.object(host, "device_access_succeeds", return_value=False), \
                 mock.patch.object(host.os, "getgrouplist", return_value=[1001]), \
                 mock.patch.object(host, "command") as execute, \
